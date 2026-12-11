@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, TypeVar, get_origin
+from typing import Any, TypeVar, get_args, get_origin
 
 import numpy as np
 import pytest
@@ -215,9 +215,11 @@ def test_strict_image_passthrough_requires_the_dtype(operator):
         pipeline.validate(pipeline_input_type=np.ndarray, strict=True)
 
     contract = pipeline.validate(pipeline_input_type=_Image, strict=True)
-    expected = np.ndarray[tuple[Any, ...], np.dtype[np.uint8]]
-    assert contract.input_type == expected
-    assert contract.output_type == expected
+    # NumPy versions spell NDArray's shape differently. Strict mode checks dtype.
+    for annotation in (contract.input_type, contract.output_type):
+        assert get_origin(annotation) is np.ndarray
+        _, dtype = get_args(annotation)
+        assert dtype == np.dtype[np.uint8]
 
     with pytest.raises(PipelineValidationError, match="contract mismatch"):
         pipeline.validate(pipeline_input_type=NDArray[np.float32], strict=True)
