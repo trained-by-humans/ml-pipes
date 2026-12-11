@@ -1,5 +1,9 @@
 from dataclasses import dataclass
+from typing import Any, TypeVar, get_args, get_origin
+
+import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from ml_pipes.core import Pipeline
 from ml_pipes.standard import (
@@ -11,7 +15,12 @@ from ml_pipes.standard import (
 )
 from ml_pipes.validation import PipelineValidationError
 from ml_pipes.context import ContextOp, Context
-from typing import Any, get_origin
+
+
+T = TypeVar("T")
+_Image = NDArray[np.uint8]
+_ImageT = TypeVar("_ImageT", bound=_Image)
+_BroadListT = TypeVar("_BroadListT", bound=list[Any])
 
 
 class IntToString:
@@ -59,20 +68,26 @@ def test_strict_skips_store_and_recall():
     Pipeline([IntToString(), Store("x"), Recall("x")]).validate(strict=True)
 
 
-def test_strict_skips_leading_batch_region_when_the_chain_stays_transitive():
+def test_strict_accepts_leading_batch_region_with_declared_input():
     class ListIdentity:
         def __call__(self, values: list[int]) -> list[int]:
             return values
 
-    Pipeline([Batch(size=2), ListIdentity(), UnBatch()]).validate(strict=True)
+    contract = Pipeline([Batch(size=2), ListIdentity(), UnBatch()]).validate(
+        strict=True,
+        pipeline_input_type=int,
+    )
+
+    assert contract.output_type is int
 
 
 def test_strict_accepts_passthrough_resolve_contract():
     Pipeline([IntToString(), PassthroughOp(), StringToFloat()]).validate(strict=True)
 
 
-def test_strict_accepts_leading_transparent_operator_before_concrete_input():
-    Pipeline([Store("x"), IntToString(), StringToFloat()]).validate(strict=True)
+def test_strict_rejects_unknown_output_from_leading_store_even_with_typed_consumer():
+    with pytest.raises(PipelineValidationError, match="0:Store: output type is unresolved"):
+        Pipeline([Store("x"), IntToString(), StringToFloat()]).validate(strict=True)
 
 
 # ---------------------------------------------------------------------------
@@ -91,8 +106,11 @@ def test_strict_rejects_vague_input_only():
 
 
 def test_strict_rejects_vague_output_only():
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
         Pipeline([IntToString(), VagueOutputOp()]).validate(strict=True)
+
+    assert "concrete return annotation" in str(error.value)
+    assert "upstream" not in str(error.value)
 
 
 def test_strict_rejects_vague_output_between_typed_ops():
@@ -110,17 +128,109 @@ def test_strict_error_includes_fix_hint():
         Pipeline([VagueOp()]).validate(strict=True)
 
 
-def test_strict_accepts_fully_transitive_pipeline_with_no_concrete_input_boundary():
-    Pipeline([Store("x"), Recall("x")]).validate(strict=True)
+def test_strict_rejects_fully_transitive_pipeline_with_unknown_input():
+    with pytest.raises(PipelineValidationError, match="0:Store: output type is unresolved") as error:
+        Pipeline([Store("x"), Recall("x")]).validate(strict=True)
+
+    assert (
+        "If the resolver derives its output from the upstream type, declare a concrete pipeline_input_type."
+        in str(error.value)
+    )
 
 
 def test_strict_skips_transitive_boundaries_and_rejects_first_opaque_vague_operator():
     with pytest.raises(PipelineValidationError, match="2:VagueOp"):
-        Pipeline([Store("x"), PassthroughOp(), VagueOp()]).validate(strict=True)
+        Pipeline([Store("x"), PassthroughOp(), VagueOp()]).validate(
+            strict=True,
+            pipeline_input_type=int,
+        )
 
 
-def test_strict_accepts_fully_transitive_dynamic_chain():
-    Pipeline([Store("x"), PassthroughOp(), Recall("x")]).validate(strict=True)
+def test_strict_accepts_fully_transitive_dynamic_chain_with_declared_input():
+    contract = Pipeline([Store("x"), PassthroughOp(), Recall("x")]).validate(
+        strict=True,
+        pipeline_input_type=int,
+    )
+
+    assert contract.output_type == (int, int)
+
+
+def test_strict_does_not_try_a_synthetic_input_for_a_resolver():
+    seen = []
+
+    class IntOnlyContract:
+        def __call__(self, value: Any) -> Any:
+            return value
+
+        def resolve_contract(self, upstream_annotation, validation_error_type):
+            seen.append(upstream_annotation)
+            return (Any,), int if upstream_annotation is int else Any
+
+    pipeline = Pipeline([IntOnlyContract()])
+    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+        pipeline.validate(strict=True)
+    assert seen == [Any]
+
+    contract = pipeline.validate(strict=True, pipeline_input_type=int)
+    assert contract.output_type is int
+
+
+def test_strict_requires_a_concrete_typevar_binding_or_bound():
+    def identity(values: list[T]) -> list[T]:
+        return values
+
+    def broad_bound(values: _BroadListT) -> _BroadListT:
+        return values
+
+    for op in (identity, broad_bound):
+        pipeline = Pipeline([op])
+        with pytest.raises(PipelineValidationError, match="input type is unresolved"):
+            pipeline.validate(strict=True)
+        contract = pipeline.validate(strict=True, pipeline_input_type=list[int])
+        assert contract.output_type == list[int]
+
+
+def test_strict_rejects_an_unbound_output_typevar():
+    def produce(value: int) -> list[T]:
+        return []
+
+    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+        Pipeline([produce]).validate(strict=True)
+
+
+def _generic_image_identity(image: _ImageT) -> _ImageT:
+    return image
+
+
+class _ResolvedImageIdentity:
+    def __call__(self, image: _Image) -> _Image:
+        return image
+
+    def resolve_contract(self, upstream_annotation, validation_error_type):
+        return (_Image,), upstream_annotation
+
+
+@pytest.mark.parametrize(
+    "operator",
+    [_generic_image_identity, _ResolvedImageIdentity()],
+    ids=["generic", "resolver"],
+)
+def test_strict_image_passthrough_requires_the_dtype(operator):
+    pipeline = Pipeline([operator])
+
+    pipeline.validate(pipeline_input_type=np.ndarray)
+    with pytest.raises(PipelineValidationError, match="type is unresolved"):
+        pipeline.validate(pipeline_input_type=np.ndarray, strict=True)
+
+    contract = pipeline.validate(pipeline_input_type=_Image, strict=True)
+    # NumPy versions spell NDArray's shape differently. Strict mode checks dtype.
+    for annotation in (contract.input_type, contract.output_type):
+        assert get_origin(annotation) is np.ndarray
+        _, dtype = get_args(annotation)
+        assert dtype == np.dtype[np.uint8]
+
+    with pytest.raises(PipelineValidationError, match="contract mismatch"):
+        pipeline.validate(pipeline_input_type=NDArray[np.float32], strict=True)
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +316,10 @@ def test_strict_rejects_dynamic_tuple_output_with_any():
         def resolve_contract(self, upstream_annotation, validation_error_type):
             return (int,), (int, Any)
 
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
         Pipeline([DynamicTupleWithAnyOutput()]).validate(strict=True)
+
+    assert "make resolve_contract() return a concrete output type" in str(error.value)
 
 
 def test_strict_rejects_partially_unresolved_transitive_tuple_output():
@@ -218,8 +330,11 @@ def test_strict_rejects_partially_unresolved_transitive_tuple_output():
         def resolve_contract(self, upstream_annotation, validation_error_type):
             return (int,), (upstream_annotation, Any)
 
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
-        Pipeline([PartiallyResolvedDynamicTupleOutput()]).validate(strict=True)
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
+        Pipeline([PartiallyResolvedDynamicTupleOutput()]).validate(strict=True, pipeline_input_type=int)
+
+    assert "make resolve_contract() return a concrete output type" in str(error.value)
+    assert "upstream" not in str(error.value)
 
 
 def test_strict_rejects_list_any_input():

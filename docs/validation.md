@@ -307,9 +307,13 @@ Pipeline([VagueOp()]).validate(strict=True)   # raises
 
 In practice, strict mode means:
 
-- unresolved `Any` in an operator input or output is rejected
-- unresolved `Any` inside containers such as `list[Any]` or `tuple[int, Any]`
-  is also rejected
+- unresolved `Any` in a signature-based input or in any resolved step output
+  is rejected, including inside containers such as `list[Any]` or
+  `tuple[int, Any]`
+- a dynamic resolver can accept broad inputs such as `(Any,)`. Its output
+  must be concrete for the upstream annotation this pipeline supplies
+- signature-based generics pass when their types resolve from the upstream
+  annotation or from a concrete `TypeVar` bound or constraint
 - for NumPy arrays, shape is non-contractual in strict mode but dtype is
   contract-significant: `NDArray[np.uint8]` and
   `ndarray[tuple[Any, ...], dtype[np.uint8]]` are concrete, while bare
@@ -317,8 +321,22 @@ In practice, strict mode means:
 - the check is orthogonal to default mode, declared input mode, and inference
 - `auto_validate=True` remains non-strict
 
-Generic operators can still pass strict mode if they justify their boundary
-concretely through `resolve_contract(...)`.
+If a leading passthrough or region needs an upstream type to resolve its
+output, supply `pipeline_input_type` explicitly. For example,
+`Pipeline([Store("x"), Recall("x")]).validate(pipeline_input_type=int, strict=True)`
+resolves both steps. Backward inference can refine the published input type,
+while strict mode checks the boundaries resolved by the forward pass.
+
+If a step's output is unresolved, the fix depends on where its type comes from:
+
+- If the output depends on the input type, give the step a more precise input
+  annotation. Set `pipeline_input_type` for the first step or refine the previous
+  step's output for later steps. For a resolver that reads context, also check
+  the annotations of the values it reads.
+- If the return annotation or `resolve_contract()` still produces a vague
+  output with the needed input types available, fix that operator's contract.
+  For example, `def __call__(self, value: int) -> Any` needs a more precise
+  return annotation.
 
 > [!TIP]
 > For a side-effect-only passthrough operator, prefer `SideEffectOp`. It
@@ -328,7 +346,7 @@ A representative error looks like:
 
 ```text
 Strict mode violation at 0:VagueOp: input type is unresolved (Any).
-  Fix: annotate the parameter with a concrete type, or implement resolve_contract to accept and thread the upstream type dynamically.
+  Fix: annotate the parameter with a concrete type, supply a concrete upstream type for its TypeVars, or implement resolve_contract to define the boundary.
 ```
 
 ## Returned Contract and Input Modes

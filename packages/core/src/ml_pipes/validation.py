@@ -7,6 +7,7 @@ from typing import Any
 from ml_pipes._typing.annotation import (
     _are_annotations_equivalent,
     _collect_any_placeholder_bindings,
+    _contains_typevar,
     _replace_any_placeholders_in_order,
     align_source_annotation_to_target_annotations,
     collapse_annotation_parts,
@@ -16,10 +17,8 @@ from ml_pipes._typing.annotation import (
     is_assignable,
     is_concrete_annotation,
     is_output_annotation_assignable_to_input_annotations,
-    materialize_probe_annotation,
     normalize_published_annotation,
     specialize_output_annotation_from_aligned_input_annotations,
-    satisfies_annotation_constraint,
     tighten_annotation,
 )
 from ml_pipes._typing.signatures import (
@@ -123,44 +122,19 @@ class _OperatorBoundary:
     def probe_contract(
         self,
         probe_input: Any,
-        probe_annotations: dict[str, Any] | None = None,
     ) -> tuple[tuple[Any, ...], Any] | None:
         if self.dynamic_boundary is None:
             return None
 
-        if probe_annotations is None:
-            probe_annotations = dict(self.context_inputs or {})
         try:
             return _resolve_dynamic_contract(
                 self.operator,
                 probe_input,
-                probe_annotations,
+                dict(self.context_inputs or {}),
             )
         except Exception:
             return None
 
-    def does_contract_resolve_concretely(self) -> bool:
-        if self.dynamic_boundary is None:
-            return False
-        probe_input = materialize_probe_annotation(self.previous_output_type)
-        if probe_input is Any:
-            if self.collapsed_dynamic_input_annotation is None:
-                return False
-            probe_input = materialize_probe_annotation(self.collapsed_dynamic_input_annotation)
-        if probe_input is Any:
-            return False
-        probe_annotations = {
-            name: materialize_probe_annotation(annotation)
-            for name, annotation in (self.context_inputs or {}).items()
-        }
-        result = self.probe_contract(probe_input, probe_annotations)
-        if result is None:
-            return False
-        _, probe_output = result
-        return is_concrete_annotation(probe_output) and satisfies_annotation_constraint(
-            self.effective_output_type,
-            probe_output,
-        )
 
 class PipelineValidator:
     def __init__(self, operators: list[Any]):
@@ -461,24 +435,57 @@ class PipelineValidator:
 
     def _validate_contracts_strictly(self, boundaries: list[_OperatorBoundary]) -> None:
         for i, boundary in enumerate(boundaries):
-            if boundary.dynamic_boundary is None and any(
-                not is_concrete_annotation(input_annotation)
-                for input_annotation in boundary.effective_input_types
-            ):
-                raise PipelineValidationError(
-                    f"Strict mode violation at {self._label_for(i, boundary.operator)}: input type is unresolved (Any).\n"
-                    f"  Fix: annotate the parameter with a concrete type, or implement resolve_contract "
-                    f"to accept and thread the upstream type dynamically."
+            if boundary.dynamic_boundary is None:
+                input_types = boundary.effective_input_types
+                aligned_inputs = align_source_annotation_to_target_annotations(
+                    boundary.previous_output_type,
+                    input_types,
                 )
-            if not (
-                is_concrete_annotation(boundary.effective_output_type)
-                or boundary.does_contract_resolve_concretely()
-            ):
+                if aligned_inputs is not None:
+                    input_types = specialize_output_annotation_from_aligned_input_annotations(
+                        aligned_inputs,
+                        input_types,
+                        input_types,
+                    )
+                if any(
+                    not is_concrete_annotation(normalize_published_annotation(input_type))
+                    for input_type in input_types
+                ):
+                    raise PipelineValidationError(
+                        f"Strict mode violation at {self._label_for(i, boundary.operator)}: "
+                        "input type is unresolved (Any).\n"
+                        "  Fix: annotate the parameter with a concrete type, supply a concrete upstream "
+                        "type for its TypeVars, or implement resolve_contract to define the boundary."
+                    )
+
+            output_type = normalize_published_annotation(boundary.effective_output_type)
+            if not is_concrete_annotation(output_type):
                 raise PipelineValidationError(
-                    f"Strict mode violation at {self._label_for(i, boundary.operator)}: output type is unresolved (Any).\n"
-                    f"  Fix: annotate the return type with a concrete type, or implement resolve_contract "
-                    f"to return the upstream type (e.g. passthrough: return (Any,), upstream_annotation)."
+                    f"Strict mode violation at {self._label_for(i, boundary.operator)}: "
+                    "output type is unresolved (Any).\n"
+                    f"{self._strict_output_fix_hint(i, boundary)}"
                 )
+
+    @staticmethod
+    def _strict_output_fix_hint(index: int, boundary: _OperatorBoundary) -> str:
+        if boundary.dynamic_boundary is None:
+            hint = "  Fix: give the operator a concrete return annotation."
+            if not _contains_typevar(boundary.effective_boundary.output_type):
+                return hint
+            condition = "If an input parameter binds the return TypeVar"
+        else:
+            hint = "  Fix: make resolve_contract() return a concrete output type for this step."
+            condition = "If the resolver derives its output from the upstream type"
+
+        if is_concrete_annotation(normalize_published_annotation(boundary.previous_output_type)):
+            return hint
+        upstream_fix = (
+            "declare a concrete pipeline_input_type"
+            if index == 0
+            else "make the preceding step's output type concrete"
+        )
+        return f"{hint}\n  {condition}, {upstream_fix}."
+
 
 def require_operator_annotations(
     operator: Any,

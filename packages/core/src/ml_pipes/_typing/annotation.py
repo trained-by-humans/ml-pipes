@@ -402,13 +402,6 @@ def tighten_annotation(
     return current_annotation
 
 
-def satisfies_annotation_constraint(
-    constraint_annotation: Annotation,
-    annotation: Annotation,
-) -> bool:
-    return try_tighten_annotation(constraint_annotation, annotation) is not _UNBOUND
-
-
 def try_tighten_annotation(
     current_annotation: Annotation,
     candidate_annotation: Annotation,
@@ -460,10 +453,6 @@ def try_tighten_annotation(
 
 def normalize_published_annotation(annotation: Annotation) -> Annotation:
     return _transform_annotation(annotation, _normalize_published_annotation)
-
-
-def materialize_probe_annotation(annotation: Annotation) -> Annotation:
-    return _transform_annotation(annotation, _materialize_probe_annotation)
 
 
 def is_concrete_assignable(
@@ -1308,16 +1297,6 @@ def _normalize_published_annotation(annotation: Annotation) -> Annotation:
     if not isinstance(annotation, TypeVar):
         return annotation
     return normalize_published_annotation(_typevar_constraint_annotation(annotation))
-
-
-def _materialize_probe_annotation(annotation: Annotation) -> Annotation:
-    if isinstance(annotation, TypeVar):
-        return materialize_probe_annotation(
-            normalize_published_annotation(_typevar_constraint_annotation(annotation))
-        )
-    if annotation is Any or annotation is None or annotation is object:
-        return int
-    return annotation
 
 
 def _collect_any_placeholder_bindings(
