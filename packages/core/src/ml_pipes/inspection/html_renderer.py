@@ -341,12 +341,16 @@ class HtmlRenderer:
         views: list[StepView],
         path: str | Path,
         orientation: Orientation = "horizontal",
+        *,
+        indexable: bool = False,
     ) -> Path:
-        """Write the HTML report to *path* and return it."""
+        """Write the HTML report to *path* with ``noindex`` unless *indexable* is true."""
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
+        robots_meta = "" if indexable else '<meta name="robots" content="noindex">'
         out.write_text(
             "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"{robots_meta}"
             "<title>Pipeline inspection</title></head><body>"
             f"{self.render(views, orientation=orientation)}</body></html>",
             encoding="utf-8",

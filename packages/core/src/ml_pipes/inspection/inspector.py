@@ -125,13 +125,16 @@ class PipelineInspector:
         result: InspectionResult,
         path: str | Path,
         orientation: str = "horizontal",
+        *,
+        indexable: bool = False,
     ) -> Path:
-        """Write the built-in HTML report to *path* and return it."""
+        """Write the built-in report to *path* with ``noindex`` unless *indexable* is true."""
 
         return self._renderer.save(
             self.build_views(result),
             path,
             orientation=_normalize_orientation(orientation),
+            indexable=indexable,
         )
 
     def show(

@@ -153,6 +153,17 @@ html = inspector.render(result, orientation="horizontal")
 inspector.save(result, "inspection.html", orientation="horizontal")
 ```
 
+The built-in `save()` methods add a `noindex` directive to the saved document
+by default. Readers can still open the report from a direct link, and search
+engines must be able to fetch the file to read the directive.
+
+To leave indexing to your site's policy, pass `indexable=True` to either
+`PipelineInspector.save()` or `HtmlRenderer.save()`.
+
+```python
+inspector.save(result, "report.html", indexable=True)
+```
+
 To customize the previews, render the views with a configured instance:
 
 ```python
