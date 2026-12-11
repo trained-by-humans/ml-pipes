@@ -7,6 +7,7 @@ from typing import Any
 from ml_pipes._typing.annotation import (
     _are_annotations_equivalent,
     _collect_any_placeholder_bindings,
+    _contains_typevar,
     _replace_any_placeholders_in_order,
     align_source_annotation_to_target_annotations,
     collapse_annotation_parts,
@@ -462,9 +463,28 @@ class PipelineValidator:
                 raise PipelineValidationError(
                     f"Strict mode violation at {self._label_for(i, boundary.operator)}: "
                     "output type is unresolved (Any).\n"
-                    "  Fix: supply a concrete upstream type, such as pipeline_input_type for an entry "
-                    "step, or define a concrete return type in the annotation or resolve_contract."
+                    f"{self._strict_output_fix_hint(i, boundary)}"
                 )
+
+    @staticmethod
+    def _strict_output_fix_hint(index: int, boundary: _OperatorBoundary) -> str:
+        if boundary.dynamic_boundary is None:
+            hint = "  Fix: give the operator a concrete return annotation."
+            if not _contains_typevar(boundary.effective_boundary.output_type):
+                return hint
+            condition = "If an input parameter binds the return TypeVar"
+        else:
+            hint = "  Fix: make resolve_contract() return a concrete output type for this step."
+            condition = "If the resolver derives its output from the upstream type"
+
+        if is_concrete_annotation(normalize_published_annotation(boundary.previous_output_type)):
+            return hint
+        upstream_fix = (
+            "declare a concrete pipeline_input_type"
+            if index == 0
+            else "make the preceding step's output type concrete"
+        )
+        return f"{hint}\n  {condition}, {upstream_fix}."
 
 
 def require_operator_annotations(

@@ -106,8 +106,11 @@ def test_strict_rejects_vague_input_only():
 
 
 def test_strict_rejects_vague_output_only():
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
         Pipeline([IntToString(), VagueOutputOp()]).validate(strict=True)
+
+    assert "concrete return annotation" in str(error.value)
+    assert "upstream" not in str(error.value)
 
 
 def test_strict_rejects_vague_output_between_typed_ops():
@@ -126,8 +129,13 @@ def test_strict_error_includes_fix_hint():
 
 
 def test_strict_rejects_fully_transitive_pipeline_with_unknown_input():
-    with pytest.raises(PipelineValidationError, match="0:Store: output type is unresolved"):
+    with pytest.raises(PipelineValidationError, match="0:Store: output type is unresolved") as error:
         Pipeline([Store("x"), Recall("x")]).validate(strict=True)
+
+    assert (
+        "If the resolver derives its output from the upstream type, declare a concrete pipeline_input_type."
+        in str(error.value)
+    )
 
 
 def test_strict_skips_transitive_boundaries_and_rejects_first_opaque_vague_operator():
@@ -308,8 +316,10 @@ def test_strict_rejects_dynamic_tuple_output_with_any():
         def resolve_contract(self, upstream_annotation, validation_error_type):
             return (int,), (int, Any)
 
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
         Pipeline([DynamicTupleWithAnyOutput()]).validate(strict=True)
+
+    assert "make resolve_contract() return a concrete output type" in str(error.value)
 
 
 def test_strict_rejects_partially_unresolved_transitive_tuple_output():
@@ -320,8 +330,11 @@ def test_strict_rejects_partially_unresolved_transitive_tuple_output():
         def resolve_contract(self, upstream_annotation, validation_error_type):
             return (int,), (upstream_annotation, Any)
 
-    with pytest.raises(PipelineValidationError, match="output type is unresolved"):
-        Pipeline([PartiallyResolvedDynamicTupleOutput()]).validate(strict=True)
+    with pytest.raises(PipelineValidationError, match="output type is unresolved") as error:
+        Pipeline([PartiallyResolvedDynamicTupleOutput()]).validate(strict=True, pipeline_input_type=int)
+
+    assert "make resolve_contract() return a concrete output type" in str(error.value)
+    assert "upstream" not in str(error.value)
 
 
 def test_strict_rejects_list_any_input():
