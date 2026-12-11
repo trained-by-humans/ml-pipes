@@ -85,6 +85,32 @@ def test_pipeline_inspector_render_defaults_to_horizontal_orientation():
     assert '<div class="insp-container insp-container--horizontal">' in html
 
 
+@pytest.mark.parametrize("save_api", ["inspector", "renderer"])
+def test_saved_report_defaults_to_noindex_and_allows_opt_in(tmp_path: Path, save_api: str) -> None:
+    inspector = PipelineInspector()
+    result = _inspection_result()
+    fragment = inspector.render(result, orientation="vertical")
+    if save_api == "inspector":
+        save = inspector.save
+        report_data = result
+    else:
+        save = HtmlRenderer().save
+        report_data = inspector.build_views(result)
+
+    default = save(report_data, tmp_path / "default.html", "vertical").read_text(encoding="utf-8")
+    default_head, separator, default_body = default.partition("</head><body>")
+    assert separator
+    assert default_head.count('<meta name="robots" content="noindex">') == 1
+    assert default.count('name="robots"') == 1
+    assert default_body == f"{fragment}</body></html>"
+
+    published = save(report_data, tmp_path / "published.html", "vertical", indexable=True)
+    published_head, separator, published_body = published.read_text(encoding="utf-8").partition("</head><body>")
+    assert separator
+    assert 'name="robots"' not in published_head
+    assert published_body == default_body
+
+
 def test_pipeline_inspector_can_register_bgr_ndarray_image_formatter() -> None:
     inspector = PipelineInspector().register_value_formatter(
         np.ndarray,
