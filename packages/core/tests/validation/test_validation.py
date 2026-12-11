@@ -732,22 +732,16 @@ VALIDATION_MODE_CASES = [
         id="non-strict-backward-inference",
     ),
     pytest.param(
-        {"strict": True},
-        Any,
-        str,
-        id="strict-forward-only",
-    ),
-    pytest.param(
         {"pipeline_input_type": bool, "strict": True},
         bool,
         str,
         id="strict-forward-with-pipeline-input",
     ),
     pytest.param(
-        {"inference": True, "strict": True},
-        int,
+        {"pipeline_input_type": bool, "inference": True, "strict": True},
+        bool,
         str,
-        id="strict-backward-inference",
+        id="strict-backward-inference-with-pipeline-input",
     ),
 ]
 
@@ -1490,6 +1484,14 @@ def test_validate_matrix_for_transitive_pipeline(validate_kwargs, expected_input
     assert contract is not None
     assert contract.input_type == expected_input_type
     assert contract.output_type is expected_output_type
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_strict_rejects_unresolved_passthrough_output_with_unknown_input(inference):
+    pipeline = Pipeline([ContractPassthrough(), IntToString()])
+
+    with pytest.raises(PipelineValidationError, match="0:ContractPassthrough: output type is unresolved"):
+        pipeline.validate(strict=True, inference=inference)
 
 
 @pytest.mark.parametrize("validate_kwargs", STRICT_FAILURE_MODE_CASES)
