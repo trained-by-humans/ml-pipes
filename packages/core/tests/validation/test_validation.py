@@ -3,9 +3,20 @@ import ml_pipes.validation as validation_module
 import warnings
 
 import pytest
-from typing import Any, Generic, Literal, MutableMapping as TypingMutableMapping, MutableSequence as TypingMutableSequence, NamedTuple, Protocol, TypedDict, TypeVar
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    MutableMapping as TypingMutableMapping,
+    MutableSequence as TypingMutableSequence,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    get_origin,
+)
 
-from ml_pipes.core import Pipeline
+from ml_pipes.core import Pipeline, embed
 from ml_pipes._typing.annotation import expand_annotation_parts
 from ml_pipes.standard import (
     Batch,
@@ -665,6 +676,18 @@ class ContractPassthrough:
         return (Any,), upstream_annotation
 
 
+class StringifyScalarOrList:
+    def __call__(self, value: Any) -> str | list[str]:
+        if isinstance(value, list):
+            return [str(item) for item in value]
+        return str(value)
+
+    def resolve_contract(self, upstream_annotation, validation_error_type):
+        if get_origin(upstream_annotation) is list:
+            return (list[int],), list[str]
+        return (int,), str
+
+
 class DynamicFixedDictOutput:
     def __call__(self, value: Any) -> dict[str, int]:
         return {"x": 1}
@@ -760,6 +783,36 @@ def test_pipeline_validate_rejects_incompatible_operator_chain():
 
     with pytest.raises(PipelineValidationError, match="contract mismatch"):
         pipeline.validate()
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["normal", "strict"])
+@pytest.mark.parametrize("composition", ["embed", "join"])
+def test_embedded_pipeline_validates_with_upstream_output_type(
+    composition: str,
+    strict: bool,
+) -> None:
+    def duplicate(value: int) -> list[int]:
+        return [value, value]
+
+    child = Pipeline([StringifyScalarOrList()])
+    if composition == "embed":
+        pipeline = Pipeline([duplicate, embed(child)])
+    else:
+        pipeline = Pipeline([duplicate]) >> child
+
+    assert pipeline(3) == ["3", "3"]
+    contract = pipeline.validate(pipeline_input_type=int, strict=strict)
+    assert contract.input_type is int
+    assert contract.output_type == list[str]
+
+
+def test_embedded_pipeline_validates_with_declared_entry_input_type() -> None:
+    pipeline = Pipeline([embed(Pipeline([StringifyScalarOrList()]))])
+
+    contract = pipeline.validate(pipeline_input_type=list[int], strict=True)
+
+    assert contract.input_type == list[int]
+    assert contract.output_type == list[str]
 
 
 def test_pipeline_validate_accepts_structural_protocol_boundary():
