@@ -446,7 +446,10 @@ class Embed(Generic[InputT, OutputT]):
         validation_error_type: type[Exception],
     ) -> tuple[tuple[Any, ...], Any]:
         try:
-            type_contract = self.pipeline.validate(inference=True)
+            type_contract = self.pipeline.validate(
+                pipeline_input_type=Any if upstream_annotation is None else upstream_annotation,
+                inference=True,
+            )
         except PipelineValidationError as exc:
             raise validation_error_type(
                 f"Validation error inside Embed: {exc}"
