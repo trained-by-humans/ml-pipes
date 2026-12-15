@@ -6,23 +6,61 @@ from dataclasses import dataclass
 from math import isfinite
 from threading import TIMEOUT_MAX, Event, Lock, Thread
 from time import perf_counter
-from typing import Callable
+from typing import Callable, NamedTuple, TypeVar
 
 from ml_pipes.collectors.serial_collector import SerialCollector
 from ml_pipes.tracing import InvocationTrace
 
 
-class _RssMonitor:
-    def __init__(self, read_rss: Callable[[], int | None], interval_s: float, history_s: float) -> None:
-        self._read_rss = read_rss
+_T = TypeVar("_T")
+
+
+class _Sample(NamedTuple):
+    timestamp: float
+    rss_bytes: int | None = None
+    cpu_time_total_s: float | None = None
+    thread_count: int | None = None
+
+
+class _Usage(NamedTuple):
+    rss_peak_bytes: int | None = None
+    cpu_time_s: float | None = None
+    average_cores: float | None = None
+    peak_thread_count: int | None = None
+
+
+def _peak(previous: int | None, reading: int | None) -> int | None:
+    if reading is not None and (previous is None or reading > previous):
+        return reading
+    return previous
+
+
+def _cpu_usage(first: _Sample | None, last: _Sample | None) -> tuple[float | None, float | None]:
+    if first is None or last is None:
+        return None, None
+    initial, final = first.cpu_time_total_s, last.cpu_time_total_s
+    elapsed = last.timestamp - first.timestamp
+    if initial is None or final is None or final < initial or elapsed <= 0:
+        return None, None
+    cpu_time_s = final - initial
+    return cpu_time_s, cpu_time_s / elapsed
+
+
+class _ResourceMonitor:
+    def __init__(self, read_sample: Callable[[], _Sample], interval_s: float, history_s: float) -> None:
+        self._read_sample = read_sample
         self._interval_s = interval_s
         self._history_s = history_s
-        self._samples: deque[tuple[float, int]] = deque()
+        self._samples: deque[_Sample] = deque()
         self._lock = Lock()
         self._stop = Event()
-        self._started_at = perf_counter()
-        self.rss_start_bytes = self._read_rss()
+        initial = self._read_sample()
+        self._started_at = initial.timestamp
+        self.rss_start_bytes = initial.rss_bytes
         self._rss_peak_bytes = self.rss_start_bytes
+        self._peak_thread_count = initial.thread_count
+        self._first_cpu_sample = initial if initial.cpu_time_total_s is not None else None
+        self._last_cpu_sample = self._first_cpu_sample
         self._worker = Thread(target=self._run, name="ml-pipes-resource-monitor", daemon=True)
         try:
             self._worker.start()
@@ -33,37 +71,49 @@ class _RssMonitor:
     def _run(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                rss = self._read_and_update_peak()
-                now = perf_counter()
-                if rss is not None:
-                    self._samples.append((now, rss))
-                while self._samples and self._samples[0][0] < now - self._history_s:
+                sample = self._read_and_update_usage()
+                self._samples.append(sample)
+                cutoff = sample.timestamp - self._history_s
+                while self._samples and self._samples[0].timestamp < cutoff:
                     self._samples.popleft()
             self._stop.wait(self._interval_s)
 
-    def _read_and_update_peak(self) -> int | None:
-        rss = self._read_rss()
-        if not self._stop.is_set() and rss is not None:
-            if self._rss_peak_bytes is None or rss > self._rss_peak_bytes:
-                self._rss_peak_bytes = rss
-        return rss
+    def _read_and_update_usage(self) -> _Sample:
+        sample = self._read_sample()
+        if not self._stop.is_set():
+            self._rss_peak_bytes = _peak(self._rss_peak_bytes, sample.rss_bytes)
+            self._peak_thread_count = _peak(self._peak_thread_count, sample.thread_count)
+            if sample.cpu_time_total_s is not None:
+                if self._first_cpu_sample is None:
+                    self._first_cpu_sample = sample
+                self._last_cpu_sample = sample
+        return sample
 
-    def read_checkpoint(self) -> tuple[int | None, int | None]:
+    def read_checkpoint(self) -> tuple[int | None, _Usage]:
         with self._lock:
-            current = self._read_and_update_peak()
-            return current, self._rss_peak_bytes
+            current = self._read_and_update_usage()
+            cpu_time, cores = _cpu_usage(self._first_cpu_sample, self._last_cpu_sample)
+            return current.rss_bytes, _Usage(self._rss_peak_bytes, cpu_time, cores, self._peak_thread_count)
 
-    def peak_rss(self, start: float, end: float) -> int | None:
+    def invocation_usage(self, start: float, end: float) -> _Usage:
         with self._lock:
             if start < max(self._started_at, perf_counter() - self._history_s):
-                return None
-            peak = None
-            for timestamp, rss in reversed(self._samples):
-                if timestamp < start:
+                return _Usage()
+            rss_peak = thread_peak = None
+            first_cpu = last_cpu = None
+            for sample in reversed(self._samples):
+                if sample.timestamp < start:
                     break
-                if timestamp <= end:
-                    peak = rss if peak is None else max(peak, rss)
-            return peak
+                if sample.timestamp > end:
+                    continue
+                rss_peak = _peak(rss_peak, sample.rss_bytes)
+                thread_peak = _peak(thread_peak, sample.thread_count)
+                if sample.cpu_time_total_s is not None:
+                    first_cpu = sample
+                    if last_cpu is None:
+                        last_cpu = sample
+            cpu_time, cores = _cpu_usage(first_cpu, last_cpu)
+            return _Usage(rss_peak, cpu_time, cores, thread_peak)
 
     def stop(self) -> None:
         self._stop.set()
@@ -73,32 +123,44 @@ class _RssMonitor:
 
 @dataclass(frozen=True)
 class ResourceReport:
-    """A completed invocation and its sampled process memory peak."""
+    """A completed invocation and its sampled process resource usage."""
 
     trace: InvocationTrace
     rss_peak_bytes: int | None
+    cpu_time_s: float | None = None
+    average_cores: float | None = None
+    peak_thread_count: int | None = None
 
     def __str__(self) -> str:
-        return f"{self.trace}\n  {_format_invocation_peak(self.rss_peak_bytes)}"
+        return f"{self.trace}\n{self._format_metrics()}"
 
-
-def _format_invocation_peak(rss: int | None) -> str:
-    peak = "unavailable" if rss is None else f"{rss / 1024**2:.2f} MiB"
-    return f"Process memory · Sampled peak {peak}"
+    def _format_metrics(self) -> str:
+        peak = "unavailable" if self.rss_peak_bytes is None else f"{self.rss_peak_bytes / 1024**2:.2f} MiB"
+        cpu = "unavailable" if self.cpu_time_s is None else f"{self.cpu_time_s:.3f} s"
+        cores = "unavailable" if self.average_cores is None else f"{self.average_cores:.2f}"
+        threads = "unavailable" if self.peak_thread_count is None else str(self.peak_thread_count)
+        return (
+            f"  Process memory · Sampled peak {peak}\n"
+            f"  Process CPU · Time {cpu} · Average cores {cores}\n"
+            f"  Process threads · Sampled peak {threads}"
+        )
 
 
 @dataclass(frozen=True)
 class ResourceSummary:
-    """Session RSS readings in bytes at the time of a requested checkpoint."""
+    """Session resource readings at the time of a requested checkpoint."""
 
     rss_start_bytes: int | None
     rss_peak_bytes: int | None
     rss_current_bytes: int | None
     rss_after_gc_bytes: int | None = None
+    cpu_time_s: float | None = None
+    average_cores: float | None = None
+    peak_thread_count: int | None = None
 
 
 class ResourceCollector(SerialCollector):
-    """Sample process RSS in the background and report peaks for received traces.
+    """Sample process RSS, CPU time, and thread count for received traces.
 
     Use as a context manager or call stop() when finished sampling.
     """
@@ -122,38 +184,67 @@ class ResourceCollector(SerialCollector):
 
         process: psutil.Process | None = None
 
-        def read_rss() -> int | None:
-            nonlocal process
+        def try_read(read: Callable[[], _T]) -> _T | None:
             try:
-                if process is None:
-                    process = psutil.Process()
-                return process.memory_info().rss
+                return read()
             except (psutil.Error, OSError, NotImplementedError):
                 return None
 
+        def read_sample() -> _Sample:
+            nonlocal process
+            if process is None:
+                process = try_read(psutil.Process)
+            if process is None:
+                return _Sample(perf_counter())
+            with process.oneshot():
+                memory = try_read(process.memory_info)
+                cpu = try_read(process.cpu_times)
+                thread_count = try_read(process.num_threads)
+                return _Sample(
+                    timestamp=perf_counter(),
+                    rss_bytes=memory.rss if memory is not None else None,
+                    cpu_time_total_s=cpu.user + cpu.system if cpu is not None else None,
+                    thread_count=thread_count,
+                )
+
         self.last_report: ResourceReport | None = None
         self._print_invocation = print_invocation
-        self._monitor = _RssMonitor(read_rss, sample_interval_s, history_s)
+        self._monitor = _ResourceMonitor(read_sample, sample_interval_s, history_s)
 
     def _collect(self, trace: InvocationTrace) -> None:
         start = trace.start_time
-        peak = None if start is None else self._monitor.peak_rss(start, start + trace.total_duration_s)
-        self.last_report = ResourceReport(trace, peak)
+        usage = _Usage() if start is None else self._monitor.invocation_usage(start, start + trace.total_duration_s)
+        report = ResourceReport(
+            trace=trace,
+            rss_peak_bytes=usage.rss_peak_bytes,
+            cpu_time_s=usage.cpu_time_s,
+            average_cores=usage.average_cores,
+            peak_thread_count=usage.peak_thread_count,
+        )
+        self.last_report = report
         if self._print_invocation:
-            print(_format_invocation_peak(peak))
+            print(report._format_metrics())
 
     def summary(self, *, collect_gc: bool = False) -> ResourceSummary:
-        """Read session RSS through now and optionally measure RSS after GC.
+        """Read session resource usage and optionally measure RSS after GC.
 
         Once sampling stops, checkpoints still read current RSS and the
         session peak stays fixed.
         """
-        current, peak = self._monitor.read_checkpoint()
+        current, usage = self._monitor.read_checkpoint()
         after_gc = None
         if collect_gc:
             gc.collect()
-            after_gc, peak = self._monitor.read_checkpoint()
-        return ResourceSummary(self._monitor.rss_start_bytes, peak, current, after_gc)
+            after_gc, usage = self._monitor.read_checkpoint()
+        return ResourceSummary(
+            rss_start_bytes=self._monitor.rss_start_bytes,
+            rss_peak_bytes=usage.rss_peak_bytes,
+            rss_current_bytes=current,
+            rss_after_gc_bytes=after_gc,
+            cpu_time_s=usage.cpu_time_s,
+            average_cores=usage.average_cores,
+            peak_thread_count=usage.peak_thread_count,
+        )
 
     def stop(self) -> None:
         """Stop and join the sampling thread."""

@@ -42,7 +42,7 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=None, help="Input image path. Defaults to the sample COCO image.")
     parser.add_argument("--output", type=Path, default=None, help="Output image path. Defaults to a file under the assets directory.")
     parser.add_argument("--runs", type=int, default=5, help="Number of inference runs for aggregate stats.")
-    parser.add_argument("--process-memory", action="store_true", help="Sample process RSS during the detailed trace (requires psutil).")
+    parser.add_argument("--process-memory", action="store_true", help="Sample RSS, CPU time, and thread count during the detailed trace (requires psutil).")
     args = parser.parse_args()
 
     model_path = resolve_model_path(args.model_path, BUNDLED_MODEL_PATH)

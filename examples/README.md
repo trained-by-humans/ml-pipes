@@ -167,7 +167,7 @@ python examples/run_yolo8_tile.py --input path/to/photo.jpg --slice-wh 320 320 -
 | Example | Focus | Key args | Notes |
 |---|---|---|---|
 | `run_inspect.py` | step-by-step inspection | `--pipeline`, `--save-html`, `--dump`, `--load`, `--print-only` | renders successful runs and a synthetic failure case |
-| `run_yolo8_tracing.py` | tracing | `--runs`, `--process-memory` | prints per-step traces and optional sampled process RSS with `psutil` |
+| `run_yolo8_tracing.py` | tracing | `--runs`, `--process-memory` | prints per-step traces and optional RSS, CPU time, and thread count with `psutil` |
 
 Extra setup for the inspection entry (`run_inspect.py`):
 
