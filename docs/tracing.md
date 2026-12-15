@@ -110,7 +110,7 @@ what each collector exposes.
 | `CaptureCollector` | sync | one-shot programmatic inspection | `last_trace` |
 | `AggregateCollector` | async | rolling summaries | `avg_trace`, `total_calls`, `avg_pipeline_latency_ms`, `print_summary()`, `reset()` |
 | `ThroughputCollector` | async | live service monitoring | `fps`, `window_fps`, live status line, `print_summary()`, optional resource stats |
-| `ResourceCollector` | sync | process memory during each call | `stdout`, `last_report`, background RSS sampling |
+| `ResourceCollector` | sync | session and per-call process memory | `last_report`, `summary()`, optional live peak output |
 | `OtelCollector` | async | external observability | exported spans |
 
 ### Process memory
@@ -122,11 +122,14 @@ constructed and starts sampling the current process in the background.
 ```python
 from ml_pipes.collectors import ResourceCollector
 
-with ResourceCollector() as collector:
+with ResourceCollector(print_invocation=True) as collector:
     pipeline.set_tracing(collector)
     try:
         result = pipeline(value)
         report = collector.last_report
+        summary = collector.summary()
+        del result
+        after_gc = collector.summary(collect_gc=True)
     finally:
         pipeline.set_tracing(None)
 ```
@@ -134,16 +137,30 @@ with ResourceCollector() as collector:
 Each report shows the highest RSS sample in the invocation's time window.
 RSS is the amount of the process's memory currently resident in RAM. It
 includes every thread and other work in the process, so overlapping calls can
-observe the same sample. The report prints MiB and exposes the value in bytes
-through `report.rss_peak_bytes`.
+observe the same sample. Access the latest invocation peak through
+`report.rss_peak_bytes`. Pass `print_invocation=True` to print invocation
+metrics as each trace arrives. The sampled peak is printed in MiB.
+
+Call `summary()` at any point for the session's start RSS, peak RSS, and
+current RSS in bytes. The start reading is taken when the collector is
+constructed. The session peak includes periodic samples and explicit
+checkpoint readings while monitoring is active. With `collect_gc=True`, the
+summary also reports `rss_after_gc_bytes` so you can compare RSS before and
+after garbage collection. Drop any results you are done using before taking
+that checkpoint. Checkpoints leave monitoring active, and collecting garbage
+affects the whole process.
 
 The defaults are a 10 ms sampling interval and 60 seconds of history. Use
 `sample_interval_s` or `history_s` to adjust them. A short call can fall
-between samples. The peak is unavailable if there were no readings during the
-call or if its start is outside the retained history.
+between samples. The invocation peak is unavailable if there were no readings
+during the call or if its start is outside the retained history. Increase
+`history_s` to cover longer calls. The session peak is retained even after
+individual samples expire.
 
 Share one collector across pipelines in the same process to use the same
 samples. Exit the context manager or call `stop()` when sampling is finished.
+Subsequent summaries can still read current or post-GC RSS while the recorded
+session peak stays fixed.
 
 ## Creating Custom Collectors
 

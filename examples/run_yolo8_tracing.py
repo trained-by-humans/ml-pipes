@@ -61,6 +61,8 @@ def main() -> int:
         pipeline.set_tracing(collector)
         stack.callback(pipeline.set_tracing, None)
         pipeline(image_path)
+        if isinstance(collector, ResourceCollector) and collector.last_report is not None:
+            print(collector.last_report)
 
     # --- aggregate over N runs ---
     print(f"\n=== Aggregate over {args.runs} runs ===\n")
