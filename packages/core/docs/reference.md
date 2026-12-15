@@ -11,12 +11,15 @@ package catalogs, see
 |---|---|
 | `ml_pipes.core` | Owns `Pipeline`, `Operator`, and pipeline-composition helpers such as `embed()` and `inline()`. |
 | `ml_pipes.standard` | Owns the generic reusable operators listed below. |
+| `ml_pipes.collectors` | Provides collectors for [timing, throughput, and process memory](../../../docs/tracing.md#built-in-collectors). |
+| `ml_pipes.memory` | Provides [on-demand pipeline memory snapshots](../../../docs/tracing.md#pipeline-memory-snapshots). |
 
 ## Core Pipeline Primitives
 
 | API | Notes |
 |---|---|
 | `Pipeline([...])` | Ordered execution harness around operator boundaries. |
+| `Pipeline.memory_snapshot()` | Estimates the known storage retained by the pipeline's operators at the time of the call. |
 | `Operator` | Decorator for self-describing callable classes. |
 | `embed(p)` / `Embed(p)` | Joins a child pipeline as one isolated step. |
 | `inline(p)` / `Inline(p)` | Flattens a child pipeline into the parent at construction time. |

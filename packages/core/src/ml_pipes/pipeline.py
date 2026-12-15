@@ -5,7 +5,7 @@ import logging
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any, Callable, Generic, Iterable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, TypeVar
 
 from ml_pipes._typing.annotation import (
     format_annotation,
@@ -29,6 +29,9 @@ from ml_pipes.tracing import (
     operator_config,
 )
 from ml_pipes.validation import PipelineValidationError, PipelineValidator, TypeContract
+
+if TYPE_CHECKING:
+    from ml_pipes.memory import PipelineMemorySnapshot
 
 _log = logging.getLogger(__name__)
 
@@ -165,6 +168,12 @@ class Pipeline(Generic[InputT, OutputT]):
             pass
         return InspectionResult(freeze_trace(trace).spans)
 
+    def memory_snapshot(self) -> PipelineMemorySnapshot:
+        """Estimate Python-visible storage retained by this pipeline's operators."""
+        from ml_pipes.memory import snapshot_pipeline_memory
+
+        return snapshot_pipeline_memory(self)
+
     def __repr__(self) -> str:
         return self._describe().render()
 
@@ -263,6 +272,8 @@ class Pipeline(Generic[InputT, OutputT]):
                     break
         finally:
             trace.total_duration_s = time.perf_counter() - t_start
+            if isinstance(trace, InvocationTrace):
+                trace.start_time = t_start
         return current, trace
 
     def _step_into_region(

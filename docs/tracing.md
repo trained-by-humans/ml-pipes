@@ -110,13 +110,91 @@ what each collector exposes.
 | `CaptureCollector` | sync | one-shot programmatic inspection | `last_trace` |
 | `AggregateCollector` | async | rolling summaries | `avg_trace`, `total_calls`, `avg_pipeline_latency_ms`, `print_summary()`, `reset()` |
 | `ThroughputCollector` | async | live service monitoring | `fps`, `window_fps`, live status line, `print_summary()`, optional resource stats |
+| `ResourceCollector` | sync | session and per-call process resources | `last_report`, `summary()`, optional live metrics |
 | `OtelCollector` | async | external observability | exported spans |
+
+### Process resources
+
+Install `psutil` with `python -m pip install psutil` to use
+`ResourceCollector`. The collector checks for the dependency when it is
+constructed and starts sampling the current process in the background.
+
+```python
+from ml_pipes.collectors import ResourceCollector
+
+with ResourceCollector(print_invocation=True) as collector:
+    pipeline.set_tracing(collector)
+    try:
+        result = pipeline(value)
+        report = collector.last_report
+        summary = collector.summary()
+        del result
+        after_gc = collector.summary(collect_gc=True)
+    finally:
+        pipeline.set_tracing(None)
+```
+
+The latest report gives `rss_peak_bytes`, `cpu_time_s`, `average_cores`, and
+`peak_thread_count` for the invocation's sampled window. RSS is the process's
+resident RAM. CPU time is the change in the process's combined user and system
+CPU time between its first and last usable samples. Average cores divides
+that change by the elapsed time between those samples. Peak thread count
+includes idle threads and the sampling thread. Overlapping invocations can
+observe the same process activity. Pass `print_invocation=True` to print these
+metrics as each trace arrives.
+
+Call `summary()` at any point for the session's start RSS, peak RSS, and
+current RSS in bytes, along with session CPU time, average cores, and peak
+thread count. Session monitoring starts when the collector is constructed and
+includes periodic samples and explicit checkpoints. With `collect_gc=True`,
+the summary also reports `rss_after_gc_bytes` so you can compare RSS before
+and after garbage collection. Drop any results you are done using before
+taking that checkpoint. Checkpoints leave monitoring active, and collecting
+garbage affects the whole process.
+
+The defaults are a 10 ms sampling interval and 60 seconds of history. Use
+`sample_interval_s` or `history_s` to adjust them. A short call can fall
+between samples. CPU time and average cores require two usable readings.
+Each peak requires at least one reading for its metric. All invocation
+metrics are unavailable if the call starts before the retained history.
+Increase `history_s` to cover longer calls. Session statistics survive
+individual sample expiry.
+
+Share one collector across pipelines in the same process to use the same
+samples. Exit the context manager or call `stop()` when sampling is finished.
+Subsequent summaries can still read current or post-GC RSS while the recorded
+session CPU and peaks stay fixed.
+
+### Pipeline memory snapshots
+
+Take snapshots between calls to see how much known storage the pipeline keeps
+after setup, warmup, and execution.
+
+```python
+initialized = pipeline.memory_snapshot()
+pipeline(warmup_input)
+warmed_up = pipeline.memory_snapshot()
+for value in inputs:
+    pipeline(value)
+finished = pipeline.memory_snapshot()
+
+retained_growth_bytes = finished.known_bytes - warmed_up.known_bytes
+```
+
+`known_bytes` estimates Python-visible storage reachable from the operator
+graph, including embedded pipelines. It counts shared objects and NumPy
+backing arrays once. `numpy_storage_bytes` is the NumPy-owned portion of that
+total. The snapshot follows captured function state and the backing buffers of
+NumPy views. Module globals, attached collectors, and native allocations
+hidden behind bindings such as ONNX Runtime session pools fall outside the
+estimate. Use process RSS for the broader process footprint.
 
 ## Creating Custom Collectors
 
 All collectors receive an `InvocationTrace`.
 
 - `trace.total_duration_s` is the whole-call duration
+- `trace.start_time` is the invocation start on the `time.perf_counter()` clock
 - `trace.spans` is the ordered list of `StepSpan`
 - a region span may contain `span.child_trace`
 - the trace is already frozen before delivery
