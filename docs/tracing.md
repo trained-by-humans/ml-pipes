@@ -110,13 +110,47 @@ what each collector exposes.
 | `CaptureCollector` | sync | one-shot programmatic inspection | `last_trace` |
 | `AggregateCollector` | async | rolling summaries | `avg_trace`, `total_calls`, `avg_pipeline_latency_ms`, `print_summary()`, `reset()` |
 | `ThroughputCollector` | async | live service monitoring | `fps`, `window_fps`, live status line, `print_summary()`, optional resource stats |
+| `ResourceCollector` | sync | process memory during each call | `stdout`, `last_report`, background RSS sampling |
 | `OtelCollector` | async | external observability | exported spans |
+
+### Process memory
+
+Install `psutil` with `python -m pip install psutil` to use
+`ResourceCollector`. The collector checks for the dependency when it is
+constructed and starts sampling the current process in the background.
+
+```python
+from ml_pipes.collectors import ResourceCollector
+
+with ResourceCollector() as collector:
+    pipeline.set_tracing(collector)
+    try:
+        result = pipeline(value)
+        report = collector.last_report
+    finally:
+        pipeline.set_tracing(None)
+```
+
+Each report shows the highest RSS sample in the invocation's time window.
+RSS is the amount of the process's memory currently resident in RAM. It
+includes every thread and other work in the process, so overlapping calls can
+observe the same sample. The report prints MiB and exposes the value in bytes
+through `report.rss_peak_bytes`.
+
+The defaults are a 10 ms sampling interval and 60 seconds of history. Use
+`sample_interval_s` or `history_s` to adjust them. A short call can fall
+between samples. The peak is unavailable if there were no readings during the
+call or if its start is outside the retained history.
+
+Share one collector across pipelines in the same process to use the same
+samples. Exit the context manager or call `stop()` when sampling is finished.
 
 ## Creating Custom Collectors
 
 All collectors receive an `InvocationTrace`.
 
 - `trace.total_duration_s` is the whole-call duration
+- `trace.start_time` is the invocation start on the `time.perf_counter()` clock
 - `trace.spans` is the ordered list of `StepSpan`
 - a region span may contain `span.child_trace`
 - the trace is already frozen before delivery

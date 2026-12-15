@@ -11,6 +11,7 @@ package catalogs, see
 |---|---|
 | `ml_pipes.core` | Owns `Pipeline`, `Operator`, and pipeline-composition helpers such as `embed()` and `inline()`. |
 | `ml_pipes.standard` | Owns the generic reusable operators listed below. |
+| `ml_pipes.collectors` | Provides collectors for [timing, throughput, and process memory](../../../docs/tracing.md#built-in-collectors). |
 
 ## Core Pipeline Primitives
 

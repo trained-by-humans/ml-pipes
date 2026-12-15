@@ -263,6 +263,8 @@ class Pipeline(Generic[InputT, OutputT]):
                     break
         finally:
             trace.total_duration_s = time.perf_counter() - t_start
+            if isinstance(trace, InvocationTrace):
+                trace.start_time = t_start
         return current, trace
 
     def _step_into_region(

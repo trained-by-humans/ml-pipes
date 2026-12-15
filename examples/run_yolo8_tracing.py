@@ -8,11 +8,13 @@ Run from the repo root:
     python examples/run_yolo8_tracing.py
     python examples/run_yolo8_tracing.py --input path/to/photo.jpg
     python examples/run_yolo8_tracing.py --model-path path/to/model.onnx --runs 10
+    python examples/run_yolo8_tracing.py --process-memory
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 from common import (
@@ -30,6 +32,7 @@ from run_yolo8_onnx import BUNDLED_MODEL_PATH, yolo8_inference_pipeline
 from ml_pipes.collectors import (
     AggregateCollector,
     PrintCollector,
+    ResourceCollector,
 )
 
 
@@ -39,6 +42,7 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=None, help="Input image path. Defaults to the sample COCO image.")
     parser.add_argument("--output", type=Path, default=None, help="Output image path. Defaults to a file under the assets directory.")
     parser.add_argument("--runs", type=int, default=5, help="Number of inference runs for aggregate stats.")
+    parser.add_argument("--process-memory", action="store_true", help="Sample process RSS during the detailed trace (requires psutil).")
     args = parser.parse_args()
 
     model_path = resolve_model_path(args.model_path, BUNDLED_MODEL_PATH)
@@ -52,9 +56,11 @@ def main() -> int:
 
     # --- single detailed trace (warm-up run) ---
     print("\n=== Single invocation trace (warm-up run) ===\n")
-    pipeline.set_tracing(PrintCollector())
-    pipeline(image_path)
-    pipeline.set_tracing(None)
+    with ExitStack() as stack:
+        collector = stack.enter_context(ResourceCollector()) if args.process_memory else PrintCollector()
+        pipeline.set_tracing(collector)
+        stack.callback(pipeline.set_tracing, None)
+        pipeline(image_path)
 
     # --- aggregate over N runs ---
     print(f"\n=== Aggregate over {args.runs} runs ===\n")

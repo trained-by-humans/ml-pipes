@@ -94,6 +94,7 @@ class InvocationTrace:
     total_duration_s: float = 0.0
     batch_size: float | None = None
     workers: int | None = None
+    start_time: float | None = None  # time.perf_counter() at invocation start
 
     def span_fractions(self) -> dict[str, float]:
         if self.total_duration_s == 0.0:
@@ -129,6 +130,7 @@ def freeze_trace(trace: InvocationTrace) -> InvocationTrace:
         total_duration_s=trace.total_duration_s,
         batch_size=trace.batch_size,
         workers=trace.workers,
+        start_time=trace.start_time,
     )
 
 
