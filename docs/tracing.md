@@ -165,6 +165,30 @@ samples. Exit the context manager or call `stop()` when sampling is finished.
 Subsequent summaries can still read current or post-GC RSS while the recorded
 session CPU and peaks stay fixed.
 
+### Pipeline memory snapshots
+
+Take snapshots between calls to see how much known storage the pipeline keeps
+after setup, warmup, and execution.
+
+```python
+initialized = pipeline.memory_snapshot()
+pipeline(warmup_input)
+warmed_up = pipeline.memory_snapshot()
+for value in inputs:
+    pipeline(value)
+finished = pipeline.memory_snapshot()
+
+retained_growth_bytes = finished.known_bytes - warmed_up.known_bytes
+```
+
+`known_bytes` estimates Python-visible storage reachable from the operator
+graph, including embedded pipelines. It counts shared objects and NumPy
+backing arrays once. `numpy_storage_bytes` is the NumPy-owned portion of that
+total. The snapshot follows captured function state and the backing buffers of
+NumPy views. Module globals, attached collectors, and native allocations
+hidden behind bindings such as ONNX Runtime session pools fall outside the
+estimate. Use process RSS for the broader process footprint.
+
 ## Creating Custom Collectors
 
 All collectors receive an `InvocationTrace`.
