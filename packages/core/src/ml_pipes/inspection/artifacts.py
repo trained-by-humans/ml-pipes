@@ -69,6 +69,8 @@ class InspectionSerializer:
                 total_duration_s=span.child_trace.total_duration_s,
                 batch_size=span.child_trace.batch_size,
                 workers=span.child_trace.workers,
+                input_bytes=span.child_trace.input_bytes,
+                output_bytes=span.child_trace.output_bytes,
             )
         return dataclasses.replace(span, operator_type=None, child_trace=child)
 

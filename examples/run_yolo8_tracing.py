@@ -1,8 +1,7 @@
 """
 Trace YOLOv8 pipeline execution on a sample image.
 
-Attaches a `TraceCollector` and prints both a single invocation trace and an
-aggregate summary across repeated runs.
+Prints step timings for one call and a timing summary across repeated runs.
 
 Run from the repo root:
     python examples/run_yolo8_tracing.py
@@ -71,6 +70,7 @@ def main() -> int:
     for _ in range(args.runs):
         pipeline(image_path)
     pipeline.set_tracing(None)
+    agg.flush()
     agg.print_summary()
 
     print(f"\nAnnotated image saved to: {output_path}", file=sys.stderr)

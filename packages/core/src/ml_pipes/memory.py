@@ -1,21 +1,36 @@
-"""On-demand estimates of storage retained by a pipeline's operator graph."""
+"""Storage estimates for pipeline snapshots and invocation traces."""
 
 from __future__ import annotations
 
 import weakref
+from array import array
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from gc import get_referents
 from sys import getsizeof
-from types import CodeType, FrameType, FunctionType, ModuleType, TracebackType
+from types import (
+    BuiltinFunctionType,
+    CodeType,
+    FrameType,
+    FunctionType,
+    MethodType,
+    ModuleType,
+    TracebackType,
+)
 from typing import Any
 
 import numpy as np
 
 from ml_pipes.pipeline import Pipeline
+from ml_pipes.tracing import MemoryFootprint
 
 __all__ = ["PipelineMemorySnapshot", "snapshot_pipeline_memory"]
 
 _EXCLUDED_TYPES = (type, ModuleType, CodeType, FrameType, TracebackType, weakref.ReferenceType, *weakref.ProxyTypes)
+_PAYLOAD_EXCLUDED_TYPES = (*_EXCLUDED_TYPES, FunctionType, MethodType, BuiltinFunctionType, Iterator)
+_SCALAR_TYPES = (type(None), bool, int, float, complex, str)
+_PYTHON_BUFFER_TYPES = (bytes, bytearray, array)
+_BUFFER_TYPES = (*_PYTHON_BUFFER_TYPES, np.ndarray, memoryview)
 
 
 @dataclass(frozen=True)
@@ -62,3 +77,98 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
         pending.extend(get_referents(value))
 
     return PipelineMemorySnapshot(known_bytes, numpy_storage_bytes)
+
+
+class _BufferStorage:
+    def __init__(self, value: object = None) -> None:
+        self.seen: set[int] = set()
+        self.python_bytes: dict[int, int] = {}
+        self.ranges: set[tuple[int, int]] = set()
+        if value is not None:
+            self.add(value)
+
+    def add(self, *values: object) -> None:
+        pending = list(values)
+        while pending:
+            value = pending.pop()
+            identity = id(value)
+            value_type = type(value)
+            if value_type in _SCALAR_TYPES or identity in self.seen or issubclass(value_type, _PAYLOAD_EXCLUDED_TYPES):
+                continue
+            self.seen.add(identity)
+
+            if value_type in _PYTHON_BUFFER_TYPES:
+                # A native NumPy view can share this address through an opaque owner.
+                self._add_array_range(np.frombuffer(value, dtype=np.uint8))
+            elif issubclass(value_type, bytes):
+                # Use the built-in sizing methods for subclasses, which can override buffer export.
+                self.python_bytes[identity] = bytes.__len__(value)
+            elif issubclass(value_type, bytearray):
+                self.python_bytes[identity] = bytearray.__len__(value)
+            elif issubclass(value_type, array):
+                self.python_bytes[identity] = array.__len__(value) * array.itemsize.__get__(value)
+            elif value_type is memoryview:
+                try:
+                    pending.append(value.obj)
+                except ValueError:
+                    continue  # A released view no longer retains a buffer.
+            elif issubclass(value_type, np.ndarray):
+                base = np.ndarray.base.__get__(value)
+                if base is not None and (issubclass(type(base), _BUFFER_TYPES) or get_referents(base)):
+                    pending.append(base)
+                    continue
+
+                # A native owner such as an ONNX Runtime capsule may expose only
+                # the contiguous storage visible through the root NumPy array.
+                flags = np.ndarray.flags.__get__(value)
+                if flags.owndata or flags.c_contiguous or flags.f_contiguous:
+                    self._add_array_range(value)
+            else:
+                # Walk stored references without calling payload accessors or iterating lazy values.
+                pending.extend(get_referents(value))
+
+    def _add_array_range(self, value: np.ndarray) -> None:
+        size = np.ndarray.nbytes.__get__(value)
+        if size:
+            start = np.ndarray.__array_interface__.__get__(value)["data"][0]
+            self.ranges.add((start, start + size))
+
+    def size(self) -> int:
+        total = sum(self.python_bytes.values())
+        end = 0
+        for start, stop in sorted(self.ranges):
+            total += max(0, stop - max(start, end))
+            end = max(end, stop)
+        return total
+
+    @staticmethod
+    def merge(*storages: _BufferStorage) -> _BufferStorage:
+        merged = _BufferStorage()
+        for storage in storages:
+            merged.seen.update(storage.seen)
+            merged.python_bytes.update(storage.python_bytes)
+            merged.ranges.update(storage.ranges)
+        return merged
+
+
+def _buffer_bytes(value: object) -> int:
+    return _BufferStorage(value).size()
+
+
+def _measure_handoff(
+    step_input: object,
+    output: object,
+    context_in: Mapping[str, object],
+    context_out: Mapping[str, object],
+) -> MemoryFootprint:
+    output_storage = _BufferStorage(output)
+    context_storage = _BufferStorage(context_out)
+
+    total_storage = _BufferStorage.merge(output_storage, context_storage)
+    # The input can change in place during the step. Read its live storage at the handoff.
+    total_storage.add(step_input, context_in)
+    return MemoryFootprint(
+        output_bytes=output_storage.size(),
+        context_bytes=context_storage.size(),
+        total_bytes=total_storage.size(),
+    )

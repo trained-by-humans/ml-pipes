@@ -22,7 +22,7 @@ Package-owned guides live under `packages/<name>/docs/`.
 ## Tooling
 
 - [validation.md](validation.md) for static pipeline contract checking
-- [inspection.md](inspection.md) for one-run output capture and rendering
+- [inspection.md](inspection.md) for one-run output capture, buffer memory, and rendering
 - [tracing.md](tracing.md) for one-run timing and collectors
 - [benchmarking.md](benchmarking.md) for repeated-run measurement and sweeps
 

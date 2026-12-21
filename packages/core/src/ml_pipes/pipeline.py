@@ -4,7 +4,7 @@ import inspect
 import logging
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, TypeVar
 
 from ml_pipes._typing.annotation import (
@@ -97,6 +97,7 @@ class Pipeline(Generic[InputT, OutputT]):
         self.operators = self._flatten(list(operators))
         self._trace_collector: TraceCollector | None = None
         self._tracing_config: TracingConfig | None = None
+
         self._auto_validate = auto_validate
         if auto_validate:
             self.validate()
@@ -148,7 +149,7 @@ class Pipeline(Generic[InputT, OutputT]):
         )
 
     def inspect(self, value: InputT, *, capture_input: bool = True) -> InspectionResult:
-        """Capture step outputs, optionally including the pipeline input snapshot."""
+        """Capture step outputs and buffer sizes, optionally snapshotting the input."""
         trace = InvocationTrace()
         if capture_input:
             lazy = isinstance(value, Iterator)
@@ -161,7 +162,12 @@ class Pipeline(Generic[InputT, OutputT]):
                     output_value=repr(value) if lazy else capture_value(value),
                 )
             )
-        cfg = TracingConfig(capture_shapes=True, _capture_outputs=True, capture_config=True)
+        cfg = TracingConfig(
+            capture_shapes=True,
+            _capture_outputs=True,
+            capture_config=True,
+            capture_memory=True,
+        )
         try:
             self._execute(value, trace=trace, cfg=cfg)
         except Exception:
@@ -197,6 +203,8 @@ class Pipeline(Generic[InputT, OutputT]):
         collector: TraceCollector | None,
         cfg: TracingConfig | None,
     ) -> Any:
+        if collector is not None and cfg is None:
+            cfg = TracingConfig()
         trace = InvocationTrace() if (collector is not None or cfg is not None) else _NoOpTrace()
         try:
             result, trace = self._execute(value, trace=trace, cfg=cfg)
@@ -256,8 +264,14 @@ class Pipeline(Generic[InputT, OutputT]):
         start, end = region if region is not None else (0, len(self.operators))
         context = Context()
         current = value
+        capture_memory = cfg is not None and cfg.capture_memory
         t_start = time.perf_counter()
+        trace.start_time = t_start
         try:
+            if capture_memory:
+                from ml_pipes.memory import _buffer_bytes
+
+                trace.input_bytes = _buffer_bytes(value)
             i = start
             while i < end:
                 operator = self.operators[i]
@@ -271,9 +285,20 @@ class Pipeline(Generic[InputT, OutputT]):
                 if current is SHORT_CIRCUIT:
                     break
         finally:
-            trace.total_duration_s = time.perf_counter() - t_start
-            if isinstance(trace, InvocationTrace):
-                trace.start_time = t_start
+            end_time = time.perf_counter()
+            trace.total_duration_s = end_time - t_start
+
+        if capture_memory:
+            output_bytes = trace.input_bytes
+            for span in reversed(trace.spans):
+                if span.error:
+                    output_bytes = None
+                    break
+                if span.memory_footprint is not None:
+                    output_bytes = span.memory_footprint.output_bytes
+                    break
+            trace.output_bytes = output_bytes
+
         return current, trace
 
     def _step_into_region(
@@ -288,12 +313,36 @@ class Pipeline(Generic[InputT, OutputT]):
         label = self._label_for(i)
         region_start = i + 1
         region_end = self._find_region_end(region_start, type(operator), operator.closing_type)
+        capture_memory = cfg is not None and cfg.capture_memory
+        child_cfg = replace(cfg) if cfg is not None else None
 
         # Bounded executor: the operator can only run operators within its own region.
         def execute_region(value: Any, child_trace: RegionTraceLike) -> tuple[Any, RegionTraceLike]:
-            return self._execute(value, trace=child_trace, cfg=cfg, region=(region_start, region_end))
+            return self._execute(value, trace=child_trace, cfg=child_cfg, region=(region_start, region_end))
 
-        result = operator.run_region(current, label, execute_region, trace, cfg)
+        if capture_memory:
+            first_span = len(trace.spans)
+            start_time = time.perf_counter()
+        result = operator.run_region(current, label, execute_region, trace, child_cfg)
+        if capture_memory:
+            for index in range(first_span, len(trace.spans)):
+                span = trace.spans[index]
+                if span.label == label:
+                    if span.memory_footprint is None and isinstance(span, StepSpan):
+                        # Batch can publish the same span to several caller traces.
+                        span = replace(span)
+                        trace.spans[index] = span
+                    break
+            else:
+                span = StepSpan(
+                    label, start_time, time.perf_counter() - start_time, operator_type=type(operator)
+                )
+                trace.spans.append(span)
+            if span.memory_footprint is None:
+                from ml_pipes.memory import _measure_handoff
+
+                span.memory_footprint = _measure_handoff(current, result, context.values, context.values)
+
         if cfg and cfg._capture_outputs:
             closer = self.operators[region_end]
             lazy = isinstance(result, Iterator)
@@ -341,16 +390,23 @@ class Pipeline(Generic[InputT, OutputT]):
                 )
             )
             raise
+        duration_s = time.perf_counter() - t
+        footprint = None
+        if cfg and cfg.capture_memory:
+            from ml_pipes.memory import _measure_handoff
+
+            footprint = _measure_handoff(current, result, context.values, ctx_out.values)
         trace.spans.append(
             StepSpan(
                 label,
                 t,
-                time.perf_counter() - t,
+                duration_s,
                 operator_config=operator_config(operator) if (cfg and cfg.capture_config) else {},
                 input_shape=_extract_shape(current) if capture else None,
                 output_shape=_extract_shape(result) if capture else None,
                 output_value=capture_value(result) if (cfg and cfg._capture_outputs) else None,
                 operator_type=type(operator),
+                memory_footprint=footprint,
             )
         )
         return result, ctx_out

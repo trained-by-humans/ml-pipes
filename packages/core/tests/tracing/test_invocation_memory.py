@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+
+import numpy as np
+import pytest
+
+from ml_pipes import memory
+from ml_pipes.collectors import CaptureCollector, PrintCollector
+from ml_pipes.control import SHORT_CIRCUIT
+from ml_pipes.core import Pipeline, RegionOpener
+from ml_pipes.standard import (
+    Batch,
+    CollectItems,
+    Gather,
+    LazyPerItem,
+    PerItem,
+    Scatter,
+    Store,
+    StreamItems,
+    UnBatch,
+)
+from ml_pipes.tracing import InvocationTrace, MemoryFootprint, StepSpan, TraceCollector, TracingConfig
+
+
+def _attach_memory_collector(pipeline: Pipeline, collector: TraceCollector) -> None:
+    pipeline._tracing_config = TracingConfig(capture_memory=True)
+    pipeline.set_tracing(collector)
+
+
+def test_handoff_counts_distinct_buffers_and_deduplicates_context_aliases():
+    def decode(data):
+        return np.empty(16, dtype=np.uint8)
+
+    def prepare(image):
+        return bytearray(24)
+
+    def finish(value):
+        return b"ok"
+
+    pipeline = Pipeline([decode, Store("image"), prepare, finish, Store("image")])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    assert pipeline(b"start") == b"ok"
+
+    trace = collector.last_trace
+    assert trace.input_bytes == 5
+    assert trace.output_bytes == 2
+    assert [span.memory_footprint for span in trace.spans] == [
+        MemoryFootprint(16, 0, 21),
+        MemoryFootprint(16, 16, 16),
+        MemoryFootprint(24, 16, 40),
+        MemoryFootprint(2, 16, 42),
+        MemoryFootprint(2, 2, 18),  # The overwritten context buffer is live at this handoff.
+    ]
+    assert trace.peak_invocation_memory == (42, "3:finish")
+
+    earlier_spans = replace(trace, spans=trace.spans[:3])
+    assert earlier_spans.output_bytes == 2
+    assert earlier_spans.peak_invocation_memory == (40, "2:prepare")
+
+
+def test_handoff_counts_buffers_reachable_from_context_mapping_attributes():
+    class ContextValues(dict):
+        pass
+
+    image = bytearray(2)
+    context = ContextValues(image=image)
+    context.scratch = bytearray(8)
+
+    assert memory._measure_handoff(image, image, context, context) == MemoryFootprint(2, 10, 10)
+    assert memory._measure_handoff(image, image, context, dict(context)) == MemoryFootprint(2, 2, 10)
+
+
+def test_numpy_and_memoryview_aliases_count_their_python_buffer_once():
+    def views(buffer):
+        return (np.frombuffer(buffer, dtype=np.uint8)[1::2], memoryview(buffer)[4:])
+
+    pipeline = Pipeline([views, Store("array", source=0), Store("view", source=1)])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    pipeline(bytearray(32))
+
+    trace = collector.last_trace
+    assert trace.input_bytes == trace.output_bytes == 32
+    assert trace.spans[-1].memory_footprint == MemoryFootprint(32, 32, 32)
+
+
+@pytest.mark.parametrize("buffer", [np.empty(32, dtype=np.uint8), bytearray(32)], ids=["numpy", "python"])
+def test_overlapping_native_numpy_views_are_counted_once(buffer):
+    def export_views(buffer):
+        array = np.frombuffer(buffer, dtype=np.uint8)
+        first = np.from_dlpack(array[4:])
+        return (first, first[::2], np.from_dlpack(array[8:]))
+
+    pipeline = Pipeline([export_views])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    pipeline(buffer)
+
+    trace = collector.last_trace
+    assert trace.input_bytes == 32
+    assert trace.output_bytes == 28
+    assert trace.spans[0].memory_footprint == MemoryFootprint(28, 0, 32)
+
+
+def test_in_place_mutations_preserve_the_initial_reading_and_use_live_storage():
+    def extend(value):
+        value.append(np.empty(16, dtype=np.uint8))
+        return value
+
+    def discard(value):
+        value.clear()
+        return b"done"
+
+    buffer = np.empty(8, dtype=np.uint8)
+    original = weakref.ref(buffer)
+    payload = [buffer]
+    pipeline = Pipeline([extend, discard])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    assert pipeline(payload) == b"done"
+    del buffer
+
+    trace = collector.last_trace
+    assert original() is None
+    assert trace.input_bytes == 8
+    assert trace.output_bytes == 4
+    assert [span.memory_footprint for span in trace.spans] == [
+        MemoryFootprint(24, 0, 24),
+        MemoryFootprint(4, 0, 4),
+    ]
+    assert all(span.output_value is None for span in trace.spans)
+
+
+@pytest.mark.parametrize("steps", [[], [Store("a"), Store("b")]], ids=["empty", "with-steps"])
+def test_initial_size_is_measured_once_and_final_size_is_reused(monkeypatch, steps):
+    measure = memory._buffer_bytes
+    readings = []
+
+    def record_size(value):
+        size = measure(value)
+        readings.append(size)
+        return size
+
+    monkeypatch.setattr(memory, "_buffer_bytes", record_size)
+    pipeline = Pipeline(steps)
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+    payload = bytearray(8)
+
+    assert pipeline(payload) is payload
+
+    trace = collector.last_trace
+    assert readings == [8]
+    assert trace.input_bytes == trace.output_bytes == 8
+    assert trace.peak_invocation_memory == ((8, "0:Store") if steps else None)
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_failed_invocation_keeps_readings_and_prints_unavailable_output(capsys, error_type):
+    failure = error_type("failed")
+
+    def allocate(value):
+        return bytearray(2 * 1024**2)
+
+    def fail(value):
+        raise failure
+
+    pipeline = Pipeline([allocate, fail])
+    collector = PrintCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    with pytest.raises(error_type) as raised:
+        pipeline(bytes(1024**2))
+
+    assert raised.value is failure
+    trace = collector.last_trace
+    assert trace.input_bytes == 1024**2
+    assert trace.output_bytes is None
+    assert trace.spans[0].label == "0:allocate"
+    assert trace.spans[0].memory_footprint == MemoryFootprint(2 * 1024**2, 0, 3 * 1024**2)
+    output = capsys.readouterr().out
+    assert "Input 1.00 MiB · Output 2.00 MiB · Context 0.00 MiB · Total 3.00 MiB" in output
+    assert "Input 1.00 MiB · Output unavailable · Peak 3.00 MiB at 0:allocate" in output
+
+
+def test_region_setup_failure_keeps_prior_memory_readings():
+    failure = ValueError("region setup failed")
+
+    class FailingRegion(RegionOpener):
+        closing_type = CollectItems
+
+        def run_region(self, current, label, execute_region, trace, cfg):
+            raise failure
+
+    pipeline = Pipeline([Store("input"), FailingRegion(), CollectItems()])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    with pytest.raises(ValueError) as raised:
+        pipeline(b"input")
+
+    assert raised.value is failure
+    trace = collector.last_trace
+    assert trace.input_bytes == 5
+    assert trace.spans[0].memory_footprint == MemoryFootprint(5, 5, 5)
+    assert trace.peak_invocation_memory == (5, "0:Store")
+    assert trace.output_bytes is None
+
+
+def test_region_can_supply_its_outer_footprint():
+    footprint = MemoryFootprint(8, 0, 8)
+
+    class MeasuredRegion(RegionOpener):
+        closing_type = CollectItems
+
+        def run_region(self, current, label, execute_region, trace, cfg):
+            trace.spans.append(StepSpan(label, 0.0, 0.0, memory_footprint=footprint))
+            return bytes(8)
+
+    pipeline = Pipeline([MeasuredRegion(), CollectItems()])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    assert pipeline(bytes(4)) == bytes(8)
+    trace = collector.last_trace
+    assert trace.spans[0].memory_footprint == footprint
+    assert trace.output_bytes == 8
+
+
+def test_recovered_lazy_step_error_can_have_a_final_output():
+    def fail(value):
+        raise ValueError("failed")
+
+    def recover(values):
+        try:
+            return next(values)
+        except ValueError:
+            return b"fallback"
+
+    pipeline = Pipeline([LazyPerItem(), fail, StreamItems(), recover])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    assert pipeline([b"input"]) == b"fallback"
+
+    trace = collector.last_trace
+    assert trace.spans[0].error
+    assert trace.output_bytes == len(b"fallback")
+
+
+def test_printed_step_input_uses_previous_output_across_a_batch(capsys):
+    mib = 1024**2
+
+    def prepare(value):
+        return bytearray(2 * mib)
+
+    def resize_batch(values):
+        return [bytearray(3 * mib) for _ in values]
+
+    def finish(value):
+        return value
+
+    pipeline = Pipeline([prepare, Batch(size=1), resize_batch, UnBatch(), finish])
+    _attach_memory_collector(pipeline, PrintCollector())
+    pipeline(bytes(mib))
+
+    lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.strip()}
+    assert "Input 1.00 MiB · Output 2.00 MiB" in lines["0:prepare"]
+    assert "Input 2.00 MiB · Output 3.00 MiB" in lines["1:Batch"]
+    assert "Input 2.00 MiB · Output 3.00 MiB" in lines["2:resize_batch"]
+    assert "Input 3.00 MiB · Output 3.00 MiB" in lines["4:finish"]
+
+
+def test_normal_calls_skip_sizing_with_and_without_tracing(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("buffer sizing ran with memory capture disabled")
+
+    monkeypatch.setattr(memory, "_buffer_bytes", unexpected)
+    monkeypatch.setattr(memory, "_measure_handoff", unexpected)
+    pipeline = Pipeline([Batch(size=1), Store("item"), UnBatch()])
+    payload = b"input"
+
+    assert pipeline(payload) is payload
+
+    collector = CaptureCollector()
+    pipeline.set_tracing(collector)
+    assert pipeline(payload) is payload
+
+    trace = collector.last_trace
+    assert trace.input_bytes is trace.output_bytes is trace.peak_invocation_memory is None
+    assert all(span.memory_footprint is None for span in trace.spans)
+    child = trace.spans[-1].child_trace
+    assert child.input_bytes is child.output_bytes is None
+    assert child.spans[0].memory_footprint is None
+
+
+def test_lazy_output_is_sized_without_materializing_and_freezes_the_handoff(monkeypatch):
+    consumed = []
+
+    def copy(value):
+        consumed.append(value)
+        return bytearray(value)
+
+    pipeline = Pipeline([LazyPerItem(), copy, StreamItems()])
+    collector = CaptureCollector()
+    cfg = TracingConfig(capture_memory=True, _capture_outputs=True)
+    parent_config = weakref.ref(cfg)
+    pipeline._tracing_config = cfg
+    pipeline.set_tracing(collector)
+
+    result = pipeline([b"a", b"bc"])
+
+    trace = collector.last_trace
+    span = trace.spans[0]
+    assert not consumed
+    assert trace.input_bytes == 3
+    assert trace.output_bytes == 0
+    assert span.memory_footprint == MemoryFootprint(0, 0, 3)
+
+    cfg.capture_memory = False
+    pipeline._tracing_config = None
+    del cfg
+    assert parent_config() is None
+
+    input_readings = []
+    measure_input = memory._buffer_bytes
+
+    def record_input(value):
+        size = measure_input(value)
+        input_readings.append(size)
+        return size
+
+    monkeypatch.setattr(memory, "_buffer_bytes", record_input)
+    assert list(result) == [bytearray(b"a"), bytearray(b"bc")]
+    assert input_readings == [1, 2]
+    assert span.memory_footprint == MemoryFootprint(0, 0, 3)
+    assert span.child_trace is None
+
+
+def test_shared_batch_trace_preserves_each_callers_outer_handoff():
+    class Capture(TraceCollector):
+        def __init__(self):
+            self.traces: list[InvocationTrace] = []
+
+        def on_trace(self, trace):
+            self.traces.append(trace)
+
+    def expand_batch(values):
+        return [bytearray(len(value) * 2) for value in values]
+
+    # Both threads must record their own handoff before either delivers its trace.
+    barrier = Barrier(2)
+
+    def finish(value):
+        barrier.wait(timeout=5)
+        return value
+
+    pipeline = Pipeline([Store("input"), Batch(size=2, timeout=5), expand_batch, UnBatch(), finish])
+    collector = Capture()
+    _attach_memory_collector(pipeline, collector)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(pipeline, [bytes(8), bytes(24)])) == [bytearray(16), bytearray(48)]
+
+    traces = sorted(collector.traces, key=lambda trace: trace.input_bytes)
+    assert [trace.input_bytes for trace in traces] == [8, 24]
+    for trace in traces:
+        initial_bytes = trace.input_bytes
+        assert trace.output_bytes == initial_bytes * 2
+        assert trace.spans[1].memory_footprint is None  # Batch wait span.
+        outer = trace.spans[2]
+        assert outer.memory_footprint == MemoryFootprint(initial_bytes * 2, initial_bytes, initial_bytes * 3)
+        child = outer.child_trace
+        assert child.input_bytes == 32
+        assert child.output_bytes == 64
+        assert child.spans[0].memory_footprint == MemoryFootprint(64, 0, 96)
+        assert child.peak_invocation_memory == (96, "2:expand_batch")
+        assert trace.peak_invocation_memory == (initial_bytes * 3, "1:Batch")
+
+
+@pytest.mark.parametrize("region", ["per-item", "scatter", "lazy"])
+@pytest.mark.parametrize("capture_memory", [True, False], ids=["capture", "disabled"])
+def test_merged_regions_follow_memory_capture_flag(monkeypatch, region, capture_memory):
+    input_readings = []
+    handoffs = []
+    measure_input = memory._buffer_bytes
+    measure_handoff = memory._measure_handoff
+
+    def record_input(value):
+        size = measure_input(value)
+        input_readings.append(size)
+        return size
+
+    def record_handoff(*args):
+        footprint = measure_handoff(*args)
+        handoffs.append(footprint)
+        return footprint
+
+    def expand(value):
+        return bytearray(len(value) * 2)
+
+    def materialize(values):
+        return list(values)
+
+    monkeypatch.setattr(memory, "_buffer_bytes", record_input)
+    monkeypatch.setattr(memory, "_measure_handoff", record_handoff)
+    if region == "per-item":
+        steps = [PerItem(), expand, CollectItems()]
+    elif region == "scatter":
+        steps = [Scatter(max_concurrency=2), expand, Gather()]
+    else:
+        steps = [LazyPerItem(), expand, StreamItems(), materialize]
+    pipeline = Pipeline(steps)
+    pipeline._tracing_config = TracingConfig(capture_memory=capture_memory)
+    collector = CaptureCollector()
+    pipeline.set_tracing(collector)
+
+    assert pipeline([bytes(8), bytes(16)]) == [bytearray(16), bytearray(32)]
+
+    trace = collector.last_trace
+    if capture_memory:
+        assert trace.input_bytes == 24
+        assert trace.output_bytes == 48
+        total_bytes = 48 if region == "lazy" else 72  # Iterator storage is opaque.
+        assert trace.spans[-1].memory_footprint == MemoryFootprint(48, 0, total_bytes)
+        assert sorted(input_readings) == [8, 16, 24]
+        assert len(handoffs) == len(trace.spans) + 2
+        assert MemoryFootprint(16, 0, 24) in handoffs
+        assert MemoryFootprint(32, 0, 48) in handoffs
+    else:
+        assert trace.input_bytes is trace.output_bytes is None
+        assert not input_readings
+        assert not handoffs
+
+    child = trace.spans[0].child_trace
+    assert [span.label for span in child.spans] == ["1:expand"]
+    if region == "scatter" and capture_memory:
+        assert child.input_bytes == 12
+        assert child.output_bytes == 24
+        assert child.peak_invocation_memory == (36, "1:expand")
+        assert child.spans[0].memory_footprint == MemoryFootprint(24, 0, 36, input_bytes=12)
+    else:
+        assert child.input_bytes is child.output_bytes is child.peak_invocation_memory is None
+        assert child.spans[0].memory_footprint is None
+
+
+def test_scatter_averages_each_step_over_children_that_reached_it():
+    def expand_or_drop(value):
+        if len(value) == 8:
+            return SHORT_CIRCUIT
+        return bytearray(32)
+
+    def finish(value):
+        return bytearray(4)
+
+    pipeline = Pipeline([Scatter(max_concurrency=2), Store("item"), expand_or_drop, finish, Gather()])
+    collector = CaptureCollector()
+    _attach_memory_collector(pipeline, collector)
+
+    assert pipeline([bytes(8), bytes(16)]) == [bytearray(4)]
+
+    child = collector.last_trace.spans[0].child_trace
+    assert [span.memory_footprint for span in child.spans] == [
+        MemoryFootprint(12, 12, 12, input_bytes=12),
+        MemoryFootprint(16, 12, 28, input_bytes=12),
+        MemoryFootprint(4, 16, 52, input_bytes=32),
+    ]

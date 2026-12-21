@@ -287,6 +287,28 @@ def test_benchmark_leaves_tracing_config_untouched():
     assert pipeline._tracing_config is prior_config
 
 
+def test_benchmark_skips_memory_on_warmup_and_measured_calls(monkeypatch):
+    traces = []
+    collect = BenchmarkCollector._collect
+
+    def capture(collector, trace):
+        traces.append(trace)
+        collect(collector, trace)
+
+    def copy(value):
+        return bytearray(value)
+
+    monkeypatch.setattr(BenchmarkCollector, "_collect", capture)
+    config = MeasurementConfig(runs=2, warmup=1)
+    result = Benchmark(Pipeline([copy]), lambda: ("input", bytes(8), None, None), config).run()
+
+    assert result.total.count == 2
+    assert len(traces) == 3
+    for trace in traces:
+        assert trace.input_bytes is trace.output_bytes is None
+        assert trace.spans[0].memory_footprint is None
+
+
 def test_benchmark_per_operator_spans_present():
     config = MeasurementConfig(runs=10, warmup=2)
     result = Benchmark(_make_pipeline(), lambda: _static_input(1), measurement=config).run()

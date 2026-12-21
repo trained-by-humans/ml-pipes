@@ -13,37 +13,29 @@ It captures the operator-by-operator view of that call, including:
 
 ## Quick Example
 
+Attach `PrintCollector` to a pipeline to see the timings for a call.
+
 ```python
 from ml_pipes.collectors import PrintCollector
-from ml_pipes.core import Pipeline
-from ml_pipes.onnx import Infer
-from ml_pipes.vision import Decode, NMS, Normalize, Resize
 
 
-pipeline = Pipeline([
-    Decode(),
-    Resize((640, 640)),
-    Normalize(),
-    Infer("model.onnx"),
-    NMS(),
-])
 pipeline.set_tracing(PrintCollector())
-
-pipeline("image.jpg")
-
+pipeline(value)
 pipeline.set_tracing(None)
 ```
 
-Output:
+This excerpt shows a pipeline ending at YOLOv8 inference.
 
 ```text
-  0:Decode                       2.10ms  (  4.3%)
-  1:Resize                       0.28ms  (  0.6%)
-  2:Normalize                    2.22ms  (  4.6%)
-  3:Infer                       43.90ms  ( 90.0%)
-  4:NMS                          0.21ms  (  0.4%)
-  total                         48.73ms
+  …
+  2:Store                           0.01ms  ( 0.0%)
+  …
+  6:Infer                          39.87ms  (79.7%)
+  total                            50.00ms
 ```
+
+For a runnable detection pipeline with tracing, see
+[run_yolo8_tracing.py](https://github.com/trained-by-humans/ml-pipes/blob/main/examples/run_yolo8_tracing.py).
 
 ## How Tracing Works
 
@@ -53,37 +45,59 @@ producing traces.
 When tracing is enabled:
 
 1. each `pipeline(value)` call creates one `InvocationTrace`
-2. each operator appends a `StepSpan`
+2. each completed operator appends a `StepSpan`
 3. region operators can attach a child trace for the enclosed execution
-4. if an operator raises, the error span is still recorded
-5. the completed trace is delivered to the collector
+4. ordinary operator exceptions are recorded on their spans
+5. the collector receives the trace when the call returns or raises
 
 That means a collector always receives one whole-call trace, not partial step
 events.
 
-You enable or reconfigure tracing on an existing pipeline with
-`set_tracing(...)`.
+The read-only `pipeline.trace_collector` property returns the attached
+collector. Use `set_tracing(...)` to change it.
 
-```python
-from ml_pipes.collectors import PrintCollector
-
-
-pipeline.set_tracing(PrintCollector())
-```
-
-The currently attached collector is exposed as `pipeline.trace_collector`.
-That property is read-only; attach or remove collectors through
-`set_tracing(...)`.
-
-Tracing stays focused on runtime step timing, failures, and region structure.
-If you need per-step outputs and richer debug snapshots, use
-[`Pipeline.inspect()` and the inspection guide](inspection.md) instead.
+`Pipeline.inspect()` captures step output snapshots and buffer measurements.
+See [What Inspection Captures](inspection.md#what-inspection-captures).
 
 > [!NOTE]
 > The trace delivered to the collector is a frozen snapshot, so collectors can
 > store it safely without later pipeline mutations changing the recorded data.
 > If a collector raises, the pipeline call still completes; the tracing error
 > is logged and that trace is dropped.
+
+### Pending Spans
+
+The pipeline uses `PendingSpan` to trace lazy execution. A lazy region creates
+one for its outer boundary when it returns an iterator. The enclosed steps run
+as a consumer requests items.
+The region fills in the timing and any child trace when the iterator is
+exhausted or closed, or when an enclosed step raises an exception. When the
+pipeline call ends, tracing freezes the `PendingSpan` into a regular
+`StepSpan`.
+
+For example this call returns an iterator in `items` and leaves it unconsumed.
+
+```python
+from ml_pipes.collectors import PrintCollector
+from ml_pipes.core import Pipeline
+from ml_pipes.standard import LazyPerItem, Map, StreamItems
+
+pipeline = Pipeline([
+  LazyPerItem(),
+  Map(lambda item: item * 2),
+  StreamItems()
+])
+pipeline.set_tracing(PrintCollector())
+items = pipeline([1, 2, 3])
+```
+
+```text
+  0:LazyPerItem                     0.00ms  ( 0.0%)
+  total                             0.04ms
+```
+
+As shown above for an unconsumed iterator, the frozen trace shows only the
+region's outer span. Later iteration happens outside that trace.
 
 ## When Traces Are Useful
 

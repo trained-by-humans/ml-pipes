@@ -1,9 +1,7 @@
 # Inspection
 
-Inspection runs a pipeline once and captures the output at every operator
-boundary. It is the tool for understanding what values actually flowed through
-one call; use [tracing.md](tracing.md) when you need timings, failures, or
-collector-driven observation instead.
+Inspection runs a pipeline once and captures step outputs and buffer sizes.
+Use [tracing](tracing.md) for timings, failures, and ongoing monitoring.
 
 ## Quick Example
 
@@ -50,6 +48,7 @@ For a complete runnable inspection example, see
 Use inspection when you want to:
 
 - understand how the pipeline mutates data at each boundary
+- see where buffer usage grows
 - identify the stage at which an unwanted change was introduced or the result
   began to drift from expectations
 - double-check important stages to make sure they are working as expected
@@ -90,20 +89,35 @@ PipelineInspector().show(saved_result)
 > Inspection results are serialized with Python pickle. Load only inspection
 > files from sources you trust.
 
+## What Inspection Captures
+
+Inspection builds on the steps, timings, and failures recorded by tracing. It
+also snapshots the pipeline input and each successful step's output so you can
+see what passed through the pipeline. Region output snapshots appear at the
+closing boundary. Pass `capture_input=False` to omit the initial input snapshot.
+
+Inspection also measures the data buffers live at each step boundary, such as
+byte arrays and NumPy arrays. The measurements are in bytes.
+
+| Measurement | What it represents |
+|---|---|
+| Output | Buffers in the value the step returns |
+| Context | Buffers kept in context for the next step |
+| Total | Unique buffers held by the step's input, output, and context at the handoff, including buffers still held by the incoming context |
+
+For example, if a step returns an image and stores that same image in context,
+the image contributes once to the total. Read the measurements through each
+step's `memory_footprint` in `result.spans`. For process-wide memory, see
+[Process resources](tracing.md#process-resources).
+
+Inspection describes iterators without consuming them. An unconsumed lazy
+region shows only its outer handoff. If a later step materializes the items,
+inspection captures and measures them there. See [Pending Spans](tracing.md#pending-spans).
+
 ## How Inspection Works
 
-`Pipeline.inspect(value)` works by tracing one pipeline execution. It follows
-the same ordered span tree as tracing, with these additional conditions:
-
-- The pipeline input is captured as an initial `Input` step without changing
-  operator numbering. Pass `capture_input=False` to `inspect()` to omit it.
-- Successful step outputs are captured as snapshots, so later mutations do not
-  change the `InspectionResult`.
-- Region outputs are captured at their closing boundaries.
-- Iterator inputs and lazy outputs are described without being consumed.
-
-And then, `PipelineInspector` coordinates the following components to turn captured
-results into a report:
+As mentioned previously `Pipeline.inspect(value)` works by tracing one pipeline execution.
+`PipelineInspector` coordinates the following components to turn pipeline traces into a report:
 
 - **Formatters** translate captured values into output blocks.
 - **`PipelineInspector`** assembles the blocks into `StepView` trees, preserving
