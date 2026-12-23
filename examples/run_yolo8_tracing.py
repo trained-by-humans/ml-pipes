@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from contextlib import ExitStack
 from pathlib import Path
 
 from common import (
@@ -55,13 +54,16 @@ def main() -> int:
 
     # --- single detailed trace (warm-up run) ---
     print("\n=== Single invocation trace (warm-up run) ===\n")
-    with ExitStack() as stack:
-        collector = stack.enter_context(ResourceCollector()) if args.process_memory else PrintCollector()
-        pipeline.set_tracing(collector)
-        stack.callback(pipeline.set_tracing, None)
+    if args.process_memory:
+        with ResourceCollector() as collector:
+            pipeline.set_tracing(collector)
+            pipeline(image_path)
+            if collector.last_report is not None:
+                print(collector.last_report)
+    else:
+        pipeline.set_tracing(PrintCollector())
         pipeline(image_path)
-        if isinstance(collector, ResourceCollector) and collector.last_report is not None:
-            print(collector.last_report)
+    pipeline.set_tracing(None)
 
     # --- aggregate over N runs ---
     print(f"\n=== Aggregate over {args.runs} runs ===\n")
