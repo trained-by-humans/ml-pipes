@@ -133,6 +133,18 @@ def test_object_array_handoff_counts_referenced_buffers_once():
     assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
 
 
+def test_structured_array_handoff_counts_nested_object_fields_once():
+    payload = np.empty(4096, dtype=np.uint8)
+    records = np.zeros(1, dtype=[("record", [("images", object, (2,)), ("count", "i4")])])
+    images = records["record"]["images"]
+    images[0, 0] = images[0, 1] = payload
+
+    result = Pipeline([lambda value: value]).inspect(records, capture_input=False)
+
+    size = records.nbytes + payload.nbytes
+    assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
+
+
 def test_masked_array_handoff_counts_both_data_and_mask_once():
     mask = np.zeros(32, dtype=bool)
 
@@ -199,6 +211,22 @@ def test_strided_native_numpy_output_counts_its_visible_storage(stride):
     result = Pipeline([export_view]).inspect(np.empty(32, dtype=np.uint8), capture_input=False)
 
     assert result.spans[0].memory_footprint == MemoryFootprint(31, 0, 32)
+
+
+def test_numpy_output_counts_storage_when_its_owner_only_exposes_an_array_interface():
+    class ArrayOwner:
+        pass
+
+    storage = np.empty(4096, dtype=np.uint8)
+
+    def expose_array(value):
+        owner = ArrayOwner()
+        owner.__array_interface__ = value[16:].__array_interface__
+        return np.asarray(owner)
+
+    result = Pipeline([expose_array]).inspect(storage, capture_input=False)
+
+    assert result.spans[0].memory_footprint == MemoryFootprint(4080, 0, 4096)
 
 
 def test_native_numpy_view_shares_storage_with_python_buffer_subclass(monkeypatch):

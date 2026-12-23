@@ -3,6 +3,7 @@ from __future__ import annotations
 from sys import getsizeof
 
 import numpy as np
+import pytest
 
 from ml_pipes.collectors import CaptureCollector
 from ml_pipes.core import Pipeline, embed
@@ -72,10 +73,12 @@ def test_snapshot_counts_shared_backing_array_once_across_embedded_pipelines():
     assert snapshot_pipeline_memory(pipeline).numpy_storage_bytes == shared.nbytes
 
 
-def test_snapshot_counts_buffers_retained_by_object_arrays_once():
+@pytest.mark.parametrize("dtype", [object, [("image", object)]], ids=["plain", "structured"])
+def test_snapshot_counts_buffers_retained_by_object_arrays_once(dtype):
     payload = np.empty(4096, dtype=np.uint8)
-    objects = np.empty(2, dtype=object)
-    objects[0] = objects[1] = payload
+    objects = np.empty(2, dtype=dtype)
+    images = objects if dtype is object else objects["image"]
+    images[0] = images[1] = payload
     view = objects[:1]
     pipeline = Pipeline([lambda value: value if view.size else None])
 

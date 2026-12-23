@@ -48,17 +48,27 @@ _BYTES_ADDRESS = _buffer_address_function("PyBytes_AsString")
 _BYTEARRAY_ADDRESS = _buffer_address_function("PyByteArray_AsString")
 
 
+def _array_object_references(value: np.ndarray) -> Iterator[object]:
+    dtype = value.dtype
+    if dtype.kind == "O":
+        yield from value.flat
+    elif dtype.fields is not None:
+        for name in dtype.names or ():
+            if dtype.fields[name][0].hasobject:
+                yield from _array_object_references(value[name])
+
+
 def _stored_references(value: object) -> list[object]:
     references = get_referents(value)
     value_type = type(value)
     if issubclass(value_type, dict):
         # CPython can omit keys from the GC traversal of string-key dictionaries.
         references.extend(dict.keys(value))
-    elif issubclass(value_type, np.ndarray) and np.ndarray.dtype.__get__(value).kind == "O":
+    elif issubclass(value_type, np.ndarray) and np.ndarray.dtype.__get__(value).hasobject:
         base = np.ndarray.base.__get__(value)
-        if not issubclass(type(base), np.ndarray) or np.ndarray.dtype.__get__(base).kind != "O":
+        if not issubclass(type(base), np.ndarray) or not np.ndarray.dtype.__get__(base).hasobject:
             # NumPy stores these Python references outside the GC traversal.
-            references.extend(np.ndarray.flat.__get__(value))
+            references.extend(_array_object_references(np.ndarray.view(value, type=np.ndarray)))
     return references
 
 
@@ -142,9 +152,7 @@ class _BufferStorage:
                 base = np.ndarray.base.__get__(value)
                 if base is not None:
                     pending.append(base)
-                if base is None or not (
-                    issubclass(type(base), _BUFFER_TYPES) or get_referents(base)
-                ):
+                if not issubclass(type(base), _BUFFER_TYPES):
                     # A native owner can expose storage only through the array.
                     self._add_array_range(value)
             else:
