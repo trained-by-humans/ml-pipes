@@ -24,7 +24,7 @@ from ml_pipes.standard import (
     StreamItems,
     UnBatch,
 )
-from ml_pipes.tracing import InvocationTrace, MemoryFootprint, StepSpan, TraceCollector, TracingConfig
+from ml_pipes.tracing import InvocationTrace, MemoryFootprint, PendingSpan, StepSpan, TraceCollector, TracingConfig
 
 
 def _attach_memory_collector(pipeline: Pipeline, collector: TraceCollector) -> None:
@@ -143,6 +143,25 @@ def test_structured_array_handoff_counts_nested_object_fields_once():
 
     size = records.nbytes + payload.nbytes
     assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
+
+
+def test_record_scalar_handoff_counts_the_backing_array_and_its_object_fields():
+    records = np.empty(2, dtype=[("image", object)])
+    image = np.empty(4096, dtype=np.uint8)
+    records["image"][0] = image
+
+    result = Pipeline([lambda value: value[0]]).inspect(records, capture_input=False)
+
+    size = records.nbytes + image.nbytes
+    assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
+
+
+def test_released_memoryview_does_not_count_a_siblings_buffer():
+    view = memoryview(bytearray(64))
+    with view[:] as sibling:
+        view.release()
+        assert memory._buffer_bytes(view) == 0
+        assert memory._buffer_bytes(sibling) == 64
 
 
 def test_masked_array_handoff_counts_both_data_and_mask_once():
@@ -370,6 +389,51 @@ def test_region_can_supply_its_outer_footprint():
     trace = collector.last_trace
     assert trace.spans[0].memory_footprint == footprint
     assert trace.output_bytes == 8
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_final_output_uses_its_region_handoff_with_a_pending_span(closed):
+    class PendingRegion(RegionOpener):
+        closing_type = CollectItems
+
+        def run_region(self, current, label, execute_region, trace, cfg):
+            span = PendingSpan(label, 0.0, 0.0)
+            trace.spans.append(span)
+            if closed:
+                span.close()
+            return bytes(8)
+
+    pipeline = Pipeline([lambda value: bytes(4), PendingRegion(), CollectItems()])
+    collector = CaptureCollector()
+    pipeline._tracing_config = TracingConfig(capture_memory=True, _capture_outputs=True)
+    pipeline.set_tracing(collector)
+
+    assert pipeline(bytes(2)) == bytes(8)
+
+    trace = collector.last_trace
+    assert trace.spans[0].memory_footprint == MemoryFootprint(4, 0, 6)
+    assert trace.spans[1].memory_footprint == (None if closed else MemoryFootprint(8, 0, 12))
+    assert trace.spans[2].output_value == bytes(8)
+    assert trace.output_bytes == (None if closed else 8)
+
+
+def test_inspection_preserves_snapshots_when_memory_measurements_fail(monkeypatch):
+    value = b"input"
+    blocked = b"unmeasurable"
+    get_references = memory._stored_references
+
+    def get_references_or_fail(item):
+        if item is value or item is blocked:
+            raise PermissionError("storage introspection denied")
+        return get_references(item)
+
+    monkeypatch.setattr(memory, "_stored_references", get_references_or_fail)
+    pipeline = Pipeline([lambda value: bytes(4), lambda value: blocked, lambda value: bytes(8), lambda value: bytes(16)])
+
+    result = pipeline.inspect(value, capture_input=False)
+
+    assert [span.output_value for span in result.spans] == [bytes(4), blocked, bytes(8), bytes(16)]
+    assert [span.memory_footprint for span in result.spans] == [None, None, None, MemoryFootprint(16, 0, 24)]
 
 
 def test_recovered_lazy_step_error_can_have_a_final_output():

@@ -101,7 +101,8 @@ Region output snapshots appear at the closing boundary.
 > omit the initial input snapshot.
 
 Inspection also measures the size of live data buffers at each step boundary
-in bytes.
+in bytes. If a measurement is unavailable, inspection still captures the step's
+output.
 
 | Measurement | What it represents |
 |---|---|

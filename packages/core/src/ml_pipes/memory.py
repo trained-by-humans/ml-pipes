@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import weakref
 from array import array
 from collections.abc import Callable, Iterator, Mapping
@@ -28,6 +29,8 @@ from ml_pipes.pipeline import Pipeline
 from ml_pipes.tracing import MemoryFootprint
 
 __all__ = ["PipelineMemorySnapshot", "snapshot_pipeline_memory"]
+
+_log = logging.getLogger(__name__)
 
 _EXCLUDED_TYPES = (type, ModuleType, CodeType, FrameType, TracebackType, weakref.ReferenceType, *weakref.ProxyTypes)
 _PAYLOAD_EXCLUDED_TYPES = (*_EXCLUDED_TYPES, FunctionType, MethodType, BuiltinFunctionType, Iterator)
@@ -59,8 +62,14 @@ def _array_object_references(value: np.ndarray) -> Iterator[object]:
 
 
 def _stored_references(value: object) -> list[object]:
-    references = get_referents(value)
     value_type = type(value)
+    if value_type is memoryview:
+        try:
+            return [value.obj]
+        except ValueError:
+            return []  # The underlying export may outlive a released view.
+
+    references = get_referents(value)
     if issubclass(value_type, dict):
         # CPython can omit keys from the GC traversal of string-key dictionaries.
         references.extend(dict.keys(value))
@@ -69,6 +78,11 @@ def _stored_references(value: object) -> list[object]:
         if not issubclass(type(base), np.ndarray) or not np.ndarray.dtype.__get__(base).hasobject:
             # NumPy stores these Python references outside the GC traversal.
             references.extend(_array_object_references(np.ndarray.view(value, type=np.ndarray)))
+    elif issubclass(value_type, np.void):
+        if value.base is not None:
+            references.append(value.base)
+        elif value.dtype.hasobject:
+            references.extend(_array_object_references(np.asarray(value)))
     return references
 
 
@@ -89,7 +103,8 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
     pending: list[object] = [pipeline]
     seen: set[int] = set()
     known_bytes = 0
-    numpy_storage_bytes = 0
+    numpy_storage = _BufferStorage()
+    python_storage = _BufferStorage()
 
     while pending:
         value = pending.pop()
@@ -109,13 +124,24 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             )
             continue
         if isinstance(value, np.ndarray):
-            if value.flags.owndata:
-                numpy_storage_bytes += value.nbytes
-            elif value.base is not None:
-                pending.append(value.base)
+            base = np.ndarray.base.__get__(value)
+            if base is not None:
+                pending.append(base)
+            if not issubclass(type(base), _BUFFER_TYPES):
+                numpy_storage._add_array_range(value)
+            if np.ndarray.flags.__get__(value).owndata:
+                # getsizeof includes data owned by the array. Count it through the range union instead.
+                known_bytes -= np.ndarray.nbytes.__get__(value)
+        elif isinstance(value, np.void) and value.base is not None:
+            # getsizeof includes the record's bytes even when they belong to its base.
+            known_bytes -= value.nbytes
+        else:
+            python_storage._add_builtin_range(value)
         pending.extend(_stored_references(value))
 
-    return PipelineMemorySnapshot(known_bytes, numpy_storage_bytes)
+    # Python exporters already include their storage in getsizeof.
+    numpy_storage_bytes = _BufferStorage.merge(numpy_storage, python_storage).size() - python_storage.size()
+    return PipelineMemorySnapshot(known_bytes + numpy_storage_bytes, numpy_storage_bytes)
 
 
 class _BufferStorage:
@@ -135,31 +161,32 @@ class _BufferStorage:
                 continue
             self.seen.add(identity)
 
-            # Read built-in storage addresses directly, including on subclasses.
-            if issubclass(value_type, bytes):
-                self._add_range(_BYTES_ADDRESS(value), bytes.__len__(value))
-            elif issubclass(value_type, bytearray):
-                self._add_range(_BYTEARRAY_ADDRESS(value), bytearray.__len__(value))
-            elif issubclass(value_type, array):
-                start, length = array.buffer_info(value)
-                self._add_range(start, length * array.itemsize.__get__(value))
-            elif value_type is memoryview:
-                try:
-                    pending.append(value.obj)
-                except ValueError:
-                    pass  # A released view no longer retains a buffer.
-            elif issubclass(value_type, np.ndarray):
+            if issubclass(value_type, np.ndarray):
                 base = np.ndarray.base.__get__(value)
                 if base is not None:
                     pending.append(base)
                 if not issubclass(type(base), _BUFFER_TYPES):
                     # A native owner can expose storage only through the array.
                     self._add_array_range(value)
-            else:
+            elif value_type is not memoryview and not self._add_builtin_range(value):
                 self._add_exported_range(value)
 
             # Stored references also include buffers in array subclass state.
             pending.extend(_stored_references(value))
+
+    def _add_builtin_range(self, value: object) -> bool:
+        # Read built-in storage addresses directly, including on subclasses.
+        value_type = type(value)
+        if issubclass(value_type, bytes):
+            self._add_range(_BYTES_ADDRESS(value), bytes.__len__(value))
+        elif issubclass(value_type, bytearray):
+            self._add_range(_BYTEARRAY_ADDRESS(value), bytearray.__len__(value))
+        elif issubclass(value_type, array):
+            start, length = array.buffer_info(value)
+            self._add_range(start, length * array.itemsize.__get__(value))
+        else:
+            return False
+        return True
 
     def _add_exported_range(self, value: object) -> None:
         if _HAS_PYTHON_BUFFER_HOOKS:
@@ -210,8 +237,12 @@ class _BufferStorage:
         return merged
 
 
-def _buffer_bytes(value: object) -> int:
-    return _BufferStorage(value).size()
+def _buffer_bytes(value: object) -> int | None:
+    try:
+        return _BufferStorage(value).size()
+    except Exception:
+        _log.debug("Could not measure input buffers", exc_info=True)
+        return None
 
 
 def _measure_handoff(
@@ -219,15 +250,19 @@ def _measure_handoff(
     output: object,
     context_in: Mapping[str, object],
     context_out: Mapping[str, object],
-) -> MemoryFootprint:
-    output_storage = _BufferStorage(output)
-    context_storage = _BufferStorage(context_out)
+) -> MemoryFootprint | None:
+    try:
+        output_storage = _BufferStorage(output)
+        context_storage = _BufferStorage(context_out)
 
-    total_storage = _BufferStorage.merge(output_storage, context_storage)
-    # The input can change in place during the step. Read its live storage at the handoff.
-    total_storage.add(step_input, context_in)
-    return MemoryFootprint(
-        output_bytes=output_storage.size(),
-        context_bytes=context_storage.size(),
-        total_bytes=total_storage.size(),
-    )
+        total_storage = _BufferStorage.merge(output_storage, context_storage)
+        # The input can change in place during the step. Read its live storage at the handoff.
+        total_storage.add(step_input, context_in)
+        return MemoryFootprint(
+            output_bytes=output_storage.size(),
+            context_bytes=context_storage.size(),
+            total_bytes=total_storage.size(),
+        )
+    except Exception:
+        _log.debug("Could not measure handoff buffers", exc_info=True)
+        return None

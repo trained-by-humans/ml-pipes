@@ -88,6 +88,43 @@ def test_snapshot_counts_buffers_retained_by_object_arrays_once(dtype):
     assert snapshot.known_bytes >= snapshot.numpy_storage_bytes
 
 
+def test_snapshot_counts_buffers_retained_by_a_record_scalar():
+    records = np.empty(2, dtype=[("image", object)])
+    image = np.empty(4096, dtype=np.uint8)
+    records["image"][0] = image
+    row = records[0]
+    retained = [records]
+    pipeline = Pipeline([lambda value: retained[0]])
+    before = pipeline.memory_snapshot()
+    retained[0] = row
+    after = pipeline.memory_snapshot()
+
+    assert after.numpy_storage_bytes == before.numpy_storage_bytes == records.nbytes + image.nbytes
+    assert after.known_bytes - before.known_bytes == getsizeof(row) - row.nbytes
+
+
+@pytest.mark.parametrize("retain_exporter", [False, True])
+def test_snapshot_deduplicates_overlapping_dlpack_views(retain_exporter):
+    exporter = bytearray(4096)
+    array = np.frombuffer(exporter, dtype=np.uint8)
+    views = (np.from_dlpack(array[:3072]), np.from_dlpack(array[1024:]))
+    retained = (*views, exporter) if retain_exporter else views
+    pipeline = Pipeline([lambda value: retained])
+
+    snapshot = pipeline.memory_snapshot()
+
+    assert snapshot.numpy_storage_bytes == (0 if retain_exporter else 4096)
+    assert snapshot.known_bytes >= 4096
+
+
+def test_snapshot_skips_the_exporter_of_a_released_memoryview():
+    view = memoryview(np.empty(64, dtype=np.uint8))
+    pipeline = Pipeline([lambda value: view])
+    with view[:]:
+        view.release()
+        assert pipeline.memory_snapshot().numpy_storage_bytes == 0
+
+
 def test_snapshot_walks_python_buffers_behind_numpy_views():
     buffer = bytearray(4096)
     array = np.frombuffer(buffer, dtype=np.uint8)[:100]

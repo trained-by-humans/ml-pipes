@@ -19,6 +19,7 @@ from ml_pipes.operator import Operator, OperatorDescription
 from ml_pipes.region import RegionCloser, RegionOpener, RegionTraceLike
 from ml_pipes.tracing import (
     InvocationTrace,
+    PendingSpan,
     StepSpan,
     TraceCollector,
     TracingConfig,
@@ -265,6 +266,7 @@ class Pipeline(Generic[InputT, OutputT]):
         context = Context()
         current = value
         capture_memory = cfg is not None and cfg.capture_memory
+        last_step = None
         t_start = time.perf_counter()
         trace.start_time = t_start
         try:
@@ -274,6 +276,7 @@ class Pipeline(Generic[InputT, OutputT]):
                 trace.input_bytes = _buffer_bytes(value)
             i = start
             while i < end:
+                last_step = i
                 operator = self.operators[i]
                 if isinstance(operator, RegionOpener):
                     current, context = self._step_into_region(i, current, context, trace, cfg)
@@ -288,15 +291,13 @@ class Pipeline(Generic[InputT, OutputT]):
             end_time = time.perf_counter()
             trace.total_duration_s = end_time - t_start
 
-        if capture_memory:
-            output_bytes: int | None = None
+        if capture_memory and last_step is not None:
+            label = self._label_for(last_step)
             for span in reversed(trace.spans):
-                if span.error:
+                if span.label == label:
+                    if not span.error and span.memory_footprint is not None:
+                        trace.output_bytes = span.memory_footprint.output_bytes
                     break
-                if span.memory_footprint is not None:
-                    output_bytes = span.memory_footprint.output_bytes
-                    break
-            trace.output_bytes = output_bytes
 
         return current, trace
 
@@ -337,7 +338,7 @@ class Pipeline(Generic[InputT, OutputT]):
                     label, start_time, time.perf_counter() - start_time, operator_type=type(operator)
                 )
                 trace.spans.append(span)
-            if span.memory_footprint is None:
+            if span.memory_footprint is None and not (isinstance(span, PendingSpan) and span.is_closed):
                 from ml_pipes.memory import _measure_handoff
 
                 span.memory_footprint = _measure_handoff(current, result, context.values, context.values)

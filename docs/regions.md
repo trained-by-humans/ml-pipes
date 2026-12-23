@@ -246,7 +246,7 @@ threads, or after some coordination step. That is the core extension point.
 
 During inspection, the pipeline measures the caller's handoff by default. An
 opener can supply `memory_footprint` on its outer span when `cfg.capture_memory`
-is enabled.
+is enabled. A `PendingSpan` can receive the default measurement until it closes.
 
 ### 4. Return the post-region value
 
