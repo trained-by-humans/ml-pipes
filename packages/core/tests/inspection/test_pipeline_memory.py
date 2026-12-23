@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from mmap import mmap
 from sys import getsizeof
 
 import numpy as np
@@ -7,7 +8,7 @@ import pytest
 
 from ml_pipes.collectors import CaptureCollector
 from ml_pipes.core import Pipeline, embed
-from ml_pipes.memory import snapshot_pipeline_memory
+from ml_pipes.memory import _buffer_bytes, snapshot_pipeline_memory
 
 
 _unrelated_array: np.ndarray
@@ -133,6 +134,29 @@ def test_snapshot_walks_python_buffers_behind_numpy_views():
 
     assert snapshot.known_bytes >= len(buffer)
     assert snapshot.numpy_storage_bytes == 0  # The backing buffer belongs to Python.
+
+
+def test_snapshot_counts_mapped_storage_through_either_numpy_constructor(tmp_path):
+    path = tmp_path / "mapped.bin"
+    path.write_bytes(bytes(4096))
+
+    def snapshot_size(*arrays):
+        return Pipeline([lambda value: arrays]).memory_snapshot().numpy_storage_bytes
+
+    with path.open("r+b") as file, mmap(file.fileno(), 0) as mapping:
+        first = np.frombuffer(mapping, dtype=np.uint8)
+        second = np.ndarray((4096,), dtype=np.uint8, buffer=mapping)
+        sizes = snapshot_size(first), snapshot_size(second), snapshot_size(first, second)
+        del first, second
+        assert sizes == (4096, 4096, 4096)
+
+
+def test_owning_numpy_array_counts_its_allocation_with_overlapping_strides():
+    array = np.ndarray((4096,), dtype=np.uint8, strides=(0,))
+    pipeline = Pipeline([lambda value: array])
+
+    assert pipeline.memory_snapshot().numpy_storage_bytes == array.nbytes
+    assert _buffer_bytes(array) == array.nbytes
 
 
 def test_snapshot_excludes_function_globals_and_the_attached_collector(monkeypatch):

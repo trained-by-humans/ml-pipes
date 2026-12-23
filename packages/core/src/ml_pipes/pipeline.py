@@ -161,6 +161,7 @@ class Pipeline(Generic[InputT, OutputT]):
                     0.0,
                     output_shape=_extract_shape(value),
                     output_value=repr(value) if lazy else capture_value(value),
+                    _is_auxiliary=True,
                 )
             )
         cfg = TracingConfig(
@@ -355,6 +356,7 @@ class Pipeline(Generic[InputT, OutputT]):
                     output_shape=_extract_shape(result) if cfg.capture_shapes else None,
                     output_value=repr(result) if lazy else capture_value(result),
                     operator_type=type(closer),
+                    _is_auxiliary=True,
                 )
             )
         return result, context

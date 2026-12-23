@@ -24,7 +24,16 @@ from ml_pipes.standard import (
     StreamItems,
     UnBatch,
 )
-from ml_pipes.tracing import InvocationTrace, MemoryFootprint, PendingSpan, StepSpan, TraceCollector, TracingConfig
+from ml_pipes.tracing import (
+    InvocationTrace,
+    MemoryFootprint,
+    PendingSpan,
+    StepSpan,
+    TraceCollector,
+    TracingConfig,
+    freeze_trace,
+    merge_traces,
+)
 
 
 def _attach_memory_collector(pipeline: Pipeline, collector: TraceCollector) -> None:
@@ -436,6 +445,44 @@ def test_inspection_preserves_snapshots_when_memory_measurements_fail(monkeypatc
     assert [span.memory_footprint for span in result.spans] == [None, None, None, MemoryFootprint(16, 0, 24)]
 
 
+def test_printed_step_input_is_unavailable_after_an_unmeasured_handoff(monkeypatch, capsys):
+    blocked = bytes(8)
+    measure = memory._measure_handoff
+
+    def measure_if_available(step_input, output, *contexts):
+        if output is blocked:
+            return None
+        return measure(step_input, output, *contexts)
+
+    monkeypatch.setattr(memory, "_measure_handoff", measure_if_available)
+    pipeline = Pipeline([lambda value: bytes(4), lambda value: blocked, lambda value: bytes(16)])
+    _attach_memory_collector(pipeline, PrintCollector())
+
+    assert pipeline(bytes(2)) == bytes(16)
+
+    line = next(line for line in capsys.readouterr().out.splitlines() if "2:<lambda>" in line)
+    assert "Input unavailable" in line
+
+
+def test_merged_input_uses_the_children_that_reached_the_step():
+    first = InvocationTrace(
+        spans=[StepSpan("0:prepare", 0, 0, memory_footprint=MemoryFootprint(4, 0, 6))],
+        input_bytes=2,
+    )
+    second = InvocationTrace(
+        spans=[
+            StepSpan("0:prepare", 0, 0),
+            StepSpan("1:finish", 0, 0, memory_footprint=MemoryFootprint(16, 0, 24)),
+        ],
+        input_bytes=2,
+    )
+
+    merged = freeze_trace(merge_traces([first, second]))
+    assert merged.spans[1].memory_footprint.input_bytes is None
+    assert "Input unavailable" in next(line for line in repr(merged).splitlines() if "1:finish" in line)
+    assert merge_traces([merged]).spans[1].memory_footprint.input_bytes is None
+
+
 def test_recovered_lazy_step_error_can_have_a_final_output():
     def fail(value):
         raise ValueError("failed")
@@ -457,7 +504,8 @@ def test_recovered_lazy_step_error_can_have_a_final_output():
     assert trace.output_bytes == len(b"fallback")
 
 
-def test_printed_step_input_uses_previous_output_across_a_batch(capsys):
+@pytest.mark.parametrize("capture_outputs", [False, True])
+def test_printed_step_input_uses_previous_output_across_a_batch(capsys, capture_outputs):
     mib = 1024**2
 
     def prepare(value):
@@ -470,7 +518,8 @@ def test_printed_step_input_uses_previous_output_across_a_batch(capsys):
         return value
 
     pipeline = Pipeline([prepare, Batch(size=1), resize_batch, UnBatch(), finish])
-    _attach_memory_collector(pipeline, PrintCollector())
+    pipeline._tracing_config = TracingConfig(capture_memory=True, _capture_outputs=capture_outputs)
+    pipeline.set_tracing(PrintCollector())
     pipeline(bytes(mib))
 
     lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.strip()}

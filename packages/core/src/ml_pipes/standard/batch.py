@@ -207,14 +207,14 @@ class Batch(RegionOpener[BatchItemT, list[BatchItemT]]):
         if not isinstance(outcome, LeaderBatch):
             batch_region_duration = outcome.batch_span.duration_s if outcome.batch_span is not None else 0.0
             lobby_wait_duration = gate_blocked_duration - batch_region_duration
-            trace.spans.append(StepSpan(f"{label}[wait]", t_gate_enter, lobby_wait_duration))
+            trace.spans.append(StepSpan(f"{label}[wait]", t_gate_enter, lobby_wait_duration, _is_auxiliary=True))
             if outcome.batch_span is not None:
                 trace.spans.append(outcome.batch_span)
             if outcome.exception is not None:
                 raise outcome.exception
             return outcome.result
 
-        trace.spans.append(StepSpan(f"{label}[wait]", t_gate_enter, gate_blocked_duration))
+        trace.spans.append(StepSpan(f"{label}[wait]", t_gate_enter, gate_blocked_duration, _is_auxiliary=True))
         current = outcome.inputs
         batch_size = len(current) if hasattr(current, "__len__") else None
         collecting = isinstance(trace, InvocationTrace)

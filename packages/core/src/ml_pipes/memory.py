@@ -127,7 +127,8 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             base = np.ndarray.base.__get__(value)
             if base is not None:
                 pending.append(base)
-            if not issubclass(type(base), _BUFFER_TYPES):
+            if type(base) is memoryview or not issubclass(type(base), _BUFFER_TYPES):
+                # A view can wrap an exporter whose getsizeof omits the buffer, such as mmap.
                 numpy_storage._add_array_range(value)
             if np.ndarray.flags.__get__(value).owndata:
                 # getsizeof includes data owned by the array. Count it through the range union instead.
@@ -207,9 +208,13 @@ class _BufferStorage:
                 self._add_array_range(np.frombuffer(view, dtype=np.uint8))
 
     def _add_array_range(self, value: np.ndarray) -> None:
-        if not np.ndarray.nbytes.__get__(value):
+        nbytes = np.ndarray.nbytes.__get__(value)
+        if not nbytes:
             return
         start = stop = np.ndarray.__array_interface__.__get__(value)["data"][0]
+        if np.ndarray.flags.__get__(value).owndata:
+            self._add_range(start, nbytes)
+            return
         for length, stride in zip(np.ndarray.shape.__get__(value), np.ndarray.strides.__get__(value)):
             offset = (length - 1) * stride
             start += min(0, offset)
