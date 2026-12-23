@@ -197,12 +197,12 @@ class Batch(RegionOpener[BatchItemT, list[BatchItemT]]):
         trace: RegionTraceLike,
         cfg: TracingConfig | None,
     ) -> Any:
-        del cfg
         gate = self.gate
 
         t_gate_enter = time.perf_counter()
         outcome = gate.enter(current)
-        gate_blocked_duration = time.perf_counter() - t_gate_enter
+        t_gate_exit = time.perf_counter()
+        gate_blocked_duration = t_gate_exit - t_gate_enter
 
         if not isinstance(outcome, LeaderBatch):
             batch_region_duration = outcome.batch_span.duration_s if outcome.batch_span is not None else 0.0
@@ -210,6 +210,9 @@ class Batch(RegionOpener[BatchItemT, list[BatchItemT]]):
             trace.spans.append(StepSpan(f"{label}[wait]", t_gate_enter, lobby_wait_duration, _is_auxiliary=True))
             if outcome.batch_span is not None:
                 trace.spans.append(outcome.batch_span)
+            elif outcome.exception is None and cfg is not None and cfg.capture_memory:
+                # The wait span already covers the whole interval without leader timing.
+                trace.spans.append(StepSpan(label, t_gate_exit, 0.0, operator_type=type(self)))
             if outcome.exception is not None:
                 raise outcome.exception
             return outcome.result

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from mmap import mmap
 from threading import Barrier
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from ml_pipes.standard import (
     StreamItems,
     UnBatch,
 )
+from ml_pipes.standard import batch as batch_module
 from ml_pipes.tracing import (
     InvocationTrace,
     MemoryFootprint,
@@ -641,6 +643,24 @@ def test_lazy_output_is_sized_without_materializing_and_freezes_the_handoff(monk
     assert input_readings == [1, 2]
     assert span.memory_footprint == MemoryFootprint(0, 0, 3)
     assert span.child_trace is None
+
+
+def test_inspection_of_batch_follower_counts_wait_time_once(monkeypatch):
+    batch = Batch(size=2)
+    follower_result = batch_module.FollowerResult(bytearray(8))
+    monkeypatch.setattr(batch.gate, "enter", lambda value: follower_result)
+    times = iter([1.0, 1.055])
+    monkeypatch.setattr(batch_module, "time", SimpleNamespace(perf_counter=lambda: next(times)))
+
+    result = Pipeline([batch, UnBatch()]).inspect(bytes(4), capture_input=False)
+
+    wait, handoff, closer = result.spans
+    assert wait.label == "0:Batch[wait]"
+    assert wait.duration_s == pytest.approx(0.055)
+    assert handoff.label == "0:Batch"
+    assert handoff.duration_s == 0.0
+    assert handoff.memory_footprint == MemoryFootprint(8, 0, 12)
+    assert closer.output_value == bytearray(8)
 
 
 def test_shared_batch_trace_preserves_each_callers_outer_handoff():
