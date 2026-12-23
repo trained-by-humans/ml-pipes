@@ -70,8 +70,10 @@ class _ResourceMonitor:
             pass
 
     def _run(self) -> None:
-        while not self._stop.is_set():
+        while True:
             with self._lock:
+                if self._stop.is_set():
+                    return
                 sample = self._read_and_update_usage()
                 self._samples.append(sample)
                 cutoff = sample.ended_at - self._history_s
@@ -117,7 +119,10 @@ class _ResourceMonitor:
             return _Usage(rss_peak, cpu_time, cores, thread_peak)
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            if not self._stop.is_set():
+                self._read_and_update_usage()
+                self._stop.set()
         if self._worker.is_alive():
             self._worker.join()
 
@@ -231,8 +236,8 @@ class ResourceCollector(SerialCollector):
     def summary(self, *, collect_gc: bool = False) -> ResourceSummary:
         """Read session resource usage and optionally measure RSS after GC.
 
-        Once sampling stops, checkpoints still read current RSS and the
-        session peak stays fixed.
+        Once sampling stops, checkpoints still read current RSS while session
+        CPU totals and peaks stay fixed at the final sample.
         """
         current, usage = self._monitor.read_checkpoint()
         after_gc = None
@@ -250,7 +255,7 @@ class ResourceCollector(SerialCollector):
         )
 
     def stop(self) -> None:
-        """Stop and join the sampling thread."""
+        """Take a final session sample, then stop and join the sampling thread."""
         self._monitor.stop()
 
     def __enter__(self) -> ResourceCollector:

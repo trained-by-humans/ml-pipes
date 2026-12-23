@@ -62,7 +62,7 @@ def test_monitor_matches_point_samples_inside_each_window(monkeypatch):
 
 def test_collector_includes_scans_that_overlap_either_invocation_boundary(monkeypatch):
     now = 7.0
-    rss = iter([100, 9000, 900, 120, 1900, 9900])
+    rss = iter([100, 9000, 900, 120, 1900, 9900, 100])
 
     def read_threads():
         nonlocal now
@@ -153,15 +153,15 @@ def test_collector_reports_unavailable_if_sampling_thread_cannot_start(monkeypat
 
 
 def test_session_summary_with_optional_gc_checkpoints(monkeypatch):
-    readings = iter([100, 150, 175, 120, 125, 200, 190])
-    cpu_readings = iter(range(7))
-    thread_readings = iter([2, 4, 6, 3, 5, 9, 10])
-    times = iter(time for time in range(10, 17) for _ in range(2))
+    readings = iter([100, 150, 175, 120, 125, 130, 200, 190])
+    cpu_readings = iter([0, 0.5, 1, 1.5, 2, 3, 4, 5])
+    thread_readings = iter([2, 4, 6, 3, 5, 5, 9, 10])
+    times = iter(time for time in range(10, 18) for _ in range(2))
     collected = []
     _mock_psutil(
         monkeypatch,
         lambda: next(readings),
-        read_cpu_times=lambda: SimpleNamespace(user=next(cpu_readings) * 0.5, system=1),
+        read_cpu_times=lambda: SimpleNamespace(user=next(cpu_readings), system=1),
         read_threads=lambda: next(thread_readings),
     )
     _mock_thread_start_failure(monkeypatch)
@@ -181,8 +181,9 @@ def test_session_summary_with_optional_gc_checkpoints(monkeypatch):
             100, 175, 125, cpu_time_s=2.0, average_cores=0.5, peak_thread_count=6,
         )
 
+    collector.stop()  # Repeated stops keep the session totals frozen at context exit.
     assert collector.summary(collect_gc=True) == ResourceSummary(
-        100, 175, 200, 190, cpu_time_s=2.0, average_cores=0.5, peak_thread_count=6,
+        100, 175, 200, 190, cpu_time_s=3.0, average_cores=0.6, peak_thread_count=6,
     )
     assert len(collected) == 2
 
