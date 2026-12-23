@@ -187,9 +187,13 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             if np.ndarray.flags.__get__(value).owndata:
                 # Count owned data through the range union.
                 known_bytes -= np.ndarray.nbytes.__get__(value)
-        elif issubclass(value_type, np.void) and value.base is not None:
-            # getsizeof includes the record's bytes even when they belong to its base.
-            known_bytes -= value.nbytes
+        elif issubclass(value_type, np.void):
+            if value.base is None:
+                # Move the owned bytes from the shallow size into the range union.
+                known_bytes -= numpy_storage._add_exported_range(value)
+            else:
+                # getsizeof includes the record's bytes even when they belong to its base.
+                known_bytes -= value.nbytes
         elif value_type is memoryview:
             exposed_storage._add_ownerless_view_range(value)
         elif issubclass(value_type, (mmap, CtypesArray, Structure, Union)):
@@ -255,23 +259,26 @@ class _BufferStorage:
             return False
         return True
 
-    def _add_exported_range(self, value: object) -> None:
+    def _add_exported_range(self, value: object) -> int:
         if _HAS_PYTHON_BUFFER_HOOKS:
             # Acquiring or releasing a view can run Python code on Python 3.12+.
             buffer = getattr_static(type(value), "__buffer__", None)
             if not isinstance(buffer, WrapperDescriptorType) or buffer.__name__ != "__buffer__":
-                return
+                return 0
             release = getattr_static(type(value), "__release_buffer__", buffer)
             if not isinstance(release, WrapperDescriptorType):
-                return
+                return 0
         try:
             view = memoryview(value)
         except Exception:
             # Values without an available buffer can still have stored references.
-            return
+            return 0
         with view:
-            if view.c_contiguous and view.nbytes:
+            nbytes = view.nbytes
+            if view.c_contiguous and nbytes:
                 self._add_array_range(np.frombuffer(view, dtype=np.uint8))
+                return nbytes
+        return 0
 
     def _add_ownerless_view_range(self, view: memoryview) -> None:
         try:

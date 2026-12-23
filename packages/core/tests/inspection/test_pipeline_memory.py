@@ -218,6 +218,20 @@ def test_snapshot_counts_buffers_retained_by_a_record_scalar():
     assert after.known_bytes - before.known_bytes == getsizeof(row) - row.nbytes
 
 
+def test_snapshot_counts_owned_record_storage_once_with_a_numpy_view():
+    size = 1024**2
+    record = np.void(bytes(size))
+    retained = [record]
+    pipeline = Pipeline([lambda value: retained])
+    before = pipeline.memory_snapshot()
+
+    retained.append(np.frombuffer(record, dtype=np.uint8))
+    after = pipeline.memory_snapshot()
+
+    assert 0 < after.known_bytes - before.known_bytes < size
+    assert before.numpy_storage_bytes == after.numpy_storage_bytes == size
+
+
 @pytest.mark.parametrize("retain_exporter", [False, True])
 def test_snapshot_deduplicates_overlapping_dlpack_views(retain_exporter):
     exporter = bytearray(4096)
