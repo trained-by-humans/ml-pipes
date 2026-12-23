@@ -153,9 +153,10 @@ what each collector exposes.
 
 ### Process resources
 
-Install `psutil` with `python -m pip install psutil` to use
-`ResourceCollector`. The collector checks for the dependency when it is
-constructed and starts sampling the current process in the background.
+Use `ResourceCollector` to see how much memory and CPU the process uses while
+your pipeline runs. It samples the process in the background and reports
+usage for individual calls and for the monitoring session. Install `psutil`
+with `python -m pip install psutil` before using it.
 
 ```python
 from ml_pipes.collectors import ResourceCollector
@@ -163,45 +164,34 @@ from ml_pipes.collectors import ResourceCollector
 with ResourceCollector(print_invocation=True) as collector:
     pipeline.set_tracing(collector)
     try:
-        result = pipeline(value)
+        pipeline(value)
         report = collector.last_report
         summary = collector.summary()
-        del result
-        after_gc = collector.summary(collect_gc=True)
     finally:
         pipeline.set_tracing(None)
 ```
 
-The latest report gives `rss_peak_bytes`, `cpu_time_s`, `average_cores`, and
-`peak_thread_count` for the invocation's sampled window. RSS is the process's
-resident RAM. CPU time is the change in the process's combined user and system
-CPU time between its first and last usable samples. Average cores divides
-that change by the elapsed time between those samples. Peak thread count
-includes idle threads and the sampling thread. Overlapping invocations can
-observe the same process activity. Pass `print_invocation=True` to print these
-metrics as each trace arrives.
+`last_report` describes the latest call. `summary()` describes the monitoring
+session. Set `print_invocation=True` to print metrics as calls finish.
 
-Call `summary()` at any point for the session's start RSS, peak RSS, and
-current RSS in bytes, along with session CPU time, average cores, and peak
-thread count. Session monitoring starts when the collector is constructed and
-includes periodic samples and explicit checkpoints. With `collect_gc=True`,
-the summary also reports `rss_after_gc_bytes` so you can compare RSS before
-and after garbage collection. Drop any results you are done using before
-taking that checkpoint. Checkpoints leave monitoring active, and collecting
-garbage affects the whole process.
+| Field | Where it appears | What it measures |
+|---|---|---|
+| `rss_peak_bytes` | Both | Highest sampled resident RAM (RSS), in bytes |
+| `cpu_time_s` | Both | Process CPU time in seconds |
+| `average_cores` | Both | Average number of CPU cores used by the process |
+| `peak_thread_count` | Both | Highest sampled process thread count, including idle threads |
+| `rss_start_bytes` | Session | RSS when monitoring began |
+| `rss_current_bytes` | Session | RSS when `summary()` was called |
+| `rss_after_gc_bytes` | Session, with `collect_gc=True` | RSS after garbage collection |
 
-The defaults are a 10 ms sampling interval and 60 seconds of history. Use
-`sample_interval_s` or `history_s` to adjust them. A short call can fall
-between samples. CPU time and average cores require two usable readings.
-Each peak requires at least one reading for its metric. All invocation
-metrics are unavailable if the call starts before the retained history.
-Increase `history_s` to cover longer calls. Session statistics survive
-individual sample expiry.
+Call reports use samples that overlap the call, so concurrent calls can share
+readings. Short calls can fall between samples and show `unavailable`. Use
+`sample_interval_s` to change the sampling interval (10 ms by default) and
+`history_s` to retain samples for longer calls (60 seconds by default).
 
-Share one collector across pipelines in the same process to use the same
-samples. Exit the context manager or call `stop()` when sampling is finished.
-Subsequent summaries can still read current or post-GC RSS while the recorded
-session CPU and peaks stay fixed.
+To see what memory the process retains after a call, release any results you
+no longer need and call `summary(collect_gc=True)`. Leaving the context manager
+or calling `stop()` ends background sampling.
 
 ## Creating Custom Collectors
 

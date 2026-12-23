@@ -11,6 +11,7 @@ import pytest
 from ml_pipes.collectors import CaptureCollector, ResourceCollector, ResourceSummary
 from ml_pipes.collectors import resource_collector
 from ml_pipes.core import Pipeline
+from ml_pipes.tracing import InvocationTrace
 
 
 def _mock_psutil(monkeypatch, read_rss, *, read_cpu_times=None, read_threads=None):
@@ -35,19 +36,19 @@ def _mock_thread_start_failure(monkeypatch):
     )
 
 
-def test_monitor_matches_only_samples_inside_each_window(monkeypatch):
+def test_monitor_matches_point_samples_inside_each_window(monkeypatch):
     now = 10.0
     monkeypatch.setattr(resource_collector, "perf_counter", lambda: now)
     sample = resource_collector._Sample
     usage = resource_collector._Usage
-    monitor = resource_collector._ResourceMonitor(lambda: sample(now), interval_s=0.01, history_s=10)
+    monitor = resource_collector._ResourceMonitor(lambda: sample(now, now), interval_s=0.01, history_s=10)
     monitor.stop()
     monitor._samples.extend([
-        sample(11, 900, 1.0, 9),
-        sample(12, 100, 2.0, 4),
-        sample(13, 400, None, 8),
-        sample(14, 200, 5.0, 6),
-        sample(15, 2000, 8.0, 20),
+        sample(11, 11, 900, 1.0, 9),
+        sample(12, 12, 100, 2.0, 4),
+        sample(13, 13, 400, None, 8),
+        sample(14, 14, 200, 5.0, 6),
+        sample(15, 15, 2000, 8.0, 20),
     ])
 
     now = 17.0
@@ -57,6 +58,30 @@ def test_monitor_matches_only_samples_inside_each_window(monkeypatch):
 
     now = 24.0
     assert monitor.invocation_usage(11.1, 14.5) == usage()  # History has expired.
+
+
+def test_collector_includes_scans_that_overlap_either_invocation_boundary(monkeypatch):
+    now = 7.0
+    rss = iter([100, 9000, 900, 120, 1900, 9900])
+
+    def read_threads():
+        nonlocal now
+        now += 1.0
+        return 1
+
+    _mock_psutil(monkeypatch, lambda: next(rss), read_threads=read_threads)
+    _mock_thread_start_failure(monkeypatch)
+    monkeypatch.setattr(resource_collector, "perf_counter", lambda: now)
+
+    with ResourceCollector() as collector:
+        monitor = collector._monitor
+        for started_at in (8.0, 9.5, 12.0, 19.5, 20.5):
+            now = started_at
+            monitor._samples.append(monitor._read_sample())
+
+        collector.on_trace(InvocationTrace(start_time=10.0, total_duration_s=10.0))
+        assert collector.last_report.rss_peak_bytes == 1900
+        assert monitor.invocation_usage(10.0, 11.0).rss_peak_bytes == 900
 
 
 def test_collector_checks_psutil_at_instantiation(monkeypatch):
@@ -131,7 +156,7 @@ def test_session_summary_with_optional_gc_checkpoints(monkeypatch):
     readings = iter([100, 150, 175, 120, 125, 200, 190])
     cpu_readings = iter(range(7))
     thread_readings = iter([2, 4, 6, 3, 5, 9, 10])
-    times = iter(range(10, 17))
+    times = iter(time for time in range(10, 17) for _ in range(2))
     collected = []
     _mock_psutil(
         monkeypatch,

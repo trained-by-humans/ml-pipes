@@ -16,7 +16,8 @@ _T = TypeVar("_T")
 
 
 class _Sample(NamedTuple):
-    timestamp: float
+    started_at: float
+    ended_at: float
     rss_bytes: int | None = None
     cpu_time_total_s: float | None = None
     thread_count: int | None = None
@@ -39,7 +40,7 @@ def _cpu_usage(first: _Sample | None, last: _Sample | None) -> tuple[float | Non
     if first is None or last is None:
         return None, None
     initial, final = first.cpu_time_total_s, last.cpu_time_total_s
-    elapsed = last.timestamp - first.timestamp
+    elapsed = last.ended_at - first.ended_at
     if initial is None or final is None or final < initial or elapsed <= 0:
         return None, None
     cpu_time_s = final - initial
@@ -55,7 +56,7 @@ class _ResourceMonitor:
         self._lock = Lock()
         self._stop = Event()
         initial = self._read_sample()
-        self._started_at = initial.timestamp
+        self._started_at = initial.ended_at
         self.rss_start_bytes = initial.rss_bytes
         self._rss_peak_bytes = self.rss_start_bytes
         self._peak_thread_count = initial.thread_count
@@ -73,8 +74,8 @@ class _ResourceMonitor:
             with self._lock:
                 sample = self._read_and_update_usage()
                 self._samples.append(sample)
-                cutoff = sample.timestamp - self._history_s
-                while self._samples and self._samples[0].timestamp < cutoff:
+                cutoff = sample.ended_at - self._history_s
+                while self._samples and self._samples[0].ended_at < cutoff:
                     self._samples.popleft()
             self._stop.wait(self._interval_s)
 
@@ -102,9 +103,9 @@ class _ResourceMonitor:
             rss_peak = thread_peak = None
             first_cpu = last_cpu = None
             for sample in reversed(self._samples):
-                if sample.timestamp < start:
+                if sample.ended_at < start:
                     break
-                if sample.timestamp > end:
+                if sample.started_at > end:
                     continue
                 rss_peak = _peak(rss_peak, sample.rss_bytes)
                 thread_peak = _peak(thread_peak, sample.thread_count)
@@ -194,18 +195,20 @@ class ResourceCollector(SerialCollector):
             nonlocal process
             if process is None:
                 process = try_read(psutil.Process)
+            started_at = perf_counter()
             if process is None:
-                return _Sample(perf_counter())
+                return _Sample(started_at, started_at)
             with process.oneshot():
                 memory = try_read(process.memory_info)
                 cpu = try_read(process.cpu_times)
                 thread_count = try_read(process.num_threads)
-                return _Sample(
-                    timestamp=perf_counter(),
-                    rss_bytes=memory.rss if memory is not None else None,
-                    cpu_time_total_s=cpu.user + cpu.system if cpu is not None else None,
-                    thread_count=thread_count,
-                )
+            return _Sample(
+                started_at=started_at,
+                ended_at=perf_counter(),
+                rss_bytes=memory.rss if memory is not None else None,
+                cpu_time_total_s=cpu.user + cpu.system if cpu is not None else None,
+                thread_count=thread_count,
+            )
 
         self.last_report: ResourceReport | None = None
         self._print_invocation = print_invocation
