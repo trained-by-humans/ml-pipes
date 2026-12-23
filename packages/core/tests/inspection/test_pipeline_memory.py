@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ctypes import create_string_buffer
+from io import BytesIO
 from mmap import ACCESS_READ, mmap
 from sys import getsizeof
 
@@ -59,6 +61,22 @@ def test_snapshot_counts_retained_string_keys():
     cache.entries = {large_key: None}
 
     assert pipeline.memory_snapshot().known_bytes - before.known_bytes == getsizeof(large_key) - getsizeof(small_key)
+
+
+@pytest.mark.parametrize("share_buffer", [False, True], ids=["exclusive", "shared"])
+def test_snapshot_counts_a_bytesio_buffer_once(share_buffer):
+    size = 1024**2
+    with BytesIO() as stream:
+        retained = [stream]
+        pipeline = Pipeline([lambda value: retained])
+        before = pipeline.memory_snapshot()
+        stream.write(bytes(size))
+        if share_buffer:
+            retained.append(stream.getvalue())
+        after = pipeline.memory_snapshot()
+
+        assert size <= after.known_bytes - before.known_bytes < 2 * size
+        assert stream.tell() == size
 
 
 def test_snapshot_counts_shared_backing_array_once_across_embedded_pipelines():
@@ -165,6 +183,22 @@ def test_snapshot_counts_a_retained_mapping_once_with_or_without_a_numpy_view(tm
         retained.append(np.frombuffer(mapping, dtype=np.uint8))
         with_view = pipeline.memory_snapshot()
         retained.clear()
+
+    assert size <= direct.known_bytes - before.known_bytes < 2 * size
+    assert 0 < with_view.known_bytes - direct.known_bytes < size
+
+
+def test_snapshot_counts_a_retained_ctypes_buffer_once_with_or_without_a_numpy_view():
+    size = 16 * 1024
+    retained = []
+    pipeline = Pipeline([lambda value: retained])
+    before = pipeline.memory_snapshot()
+
+    buffer = create_string_buffer(size)
+    retained.append(buffer)
+    direct = pipeline.memory_snapshot()
+    retained.append(np.frombuffer(buffer, dtype=np.uint8))
+    with_view = pipeline.memory_snapshot()
 
     assert size <= direct.known_bytes - before.known_bytes < 2 * size
     assert 0 < with_view.known_bytes - direct.known_bytes < size

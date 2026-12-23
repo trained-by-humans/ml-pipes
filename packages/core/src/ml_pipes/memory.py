@@ -6,10 +6,12 @@ import logging
 import weakref
 from array import array
 from collections.abc import Callable, Iterator, Mapping
+from ctypes import Array as CtypesArray
 from ctypes import c_void_p, py_object, pythonapi
 from dataclasses import dataclass
 from gc import get_referents
 from inspect import getattr_static
+from io import BytesIO
 from mmap import mmap
 from sys import getsizeof
 from types import (
@@ -111,9 +113,17 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
     while pending:
         value = pending.pop()
         identity = id(value)
-        if identity in seen or issubclass(type(value), _EXCLUDED_TYPES):
+        value_type = type(value)
+        if identity in seen or issubclass(value_type, _EXCLUDED_TYPES):
             continue
         seen.add(identity)
+
+        if issubclass(value_type, BytesIO):
+            # Holding the backing bytes makes BytesIO omit them from its own size.
+            pending.extend(get_referents(value))
+            known_bytes += getsizeof(value, 0)
+            continue
+
         known_bytes += getsizeof(value, 0)
 
         if isinstance(value, Pipeline):
@@ -138,9 +148,9 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
         elif isinstance(value, np.void) and value.base is not None:
             # getsizeof includes the record's bytes even when they belong to its base.
             known_bytes -= value.nbytes
-        elif type(value) is memoryview:
+        elif value_type is memoryview:
             exposed_storage._add_ownerless_view_range(value)
-        elif issubclass(type(value), mmap):
+        elif issubclass(value_type, (mmap, CtypesArray)):
             exposed_storage._add_exported_range(value)
         else:
             python_storage._add_builtin_range(value)
