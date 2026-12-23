@@ -19,6 +19,7 @@ from types import (
     CodeType,
     FrameType,
     FunctionType,
+    MethodDescriptorType,
     MethodType,
     ModuleType,
     TracebackType,
@@ -101,6 +102,19 @@ def _stored_references(value: object) -> list[object]:
     return references
 
 
+def _shallow_size(value: object) -> int:
+    value_type = type(value)
+    if isinstance(getattr_static(value_type, "__sizeof__"), MethodDescriptorType):
+        return getsizeof(value, 0)
+
+    # A Python override can include referents that the snapshot sizes separately.
+    for base in value_type.__mro__[1:]:
+        size_method = vars(base).get("__sizeof__")
+        if isinstance(size_method, MethodDescriptorType):
+            return size_method(value)
+    return object.__sizeof__(value)
+
+
 @dataclass(frozen=True)
 class PipelineMemorySnapshot:
     """Known bytes reachable from a pipeline, including its NumPy storage."""
@@ -133,7 +147,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
         if issubclass(value_type, BytesIO):
             # Holding the backing bytes makes BytesIO omit them from its own size.
             pending.extend(get_referents(value))
-            known_bytes += getsizeof(value, 0)
+            known_bytes += _shallow_size(value)
             continue
 
         is_numpy_array = issubclass(value_type, np.ndarray)
@@ -141,7 +155,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             # Use NumPy's size calculation so the owned buffer is included before subtraction.
             known_bytes += np.ndarray.__sizeof__(value)
         else:
-            known_bytes += getsizeof(value, 0)
+            known_bytes += _shallow_size(value)
 
         if isinstance(value, Pipeline):
             pending.append(value.operators)

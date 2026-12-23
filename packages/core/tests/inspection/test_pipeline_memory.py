@@ -45,6 +45,46 @@ def test_pipeline_memory_snapshots_show_retained_cache_growth():
     assert finished.numpy_storage_bytes == 3 * 1024**2
 
 
+def test_snapshot_counts_buffers_in_a_custom_sizeof_only_once():
+    class Cache:
+        def __init__(self):
+            self.data = np.empty(0, dtype=np.uint8)
+
+        def __call__(self, size):
+            self.data = np.empty(size, dtype=np.uint8)
+            return size
+
+        def __sizeof__(self):
+            return object.__sizeof__(self) + self.data.nbytes
+
+    size = 1024**2
+    pipeline = Pipeline([Cache()])
+    before = pipeline.memory_snapshot()
+    pipeline(size)
+    after = pipeline.memory_snapshot()
+
+    assert after.numpy_storage_bytes == size
+    assert size <= after.known_bytes - before.known_bytes < 2 * size
+
+
+def test_snapshot_preserves_native_container_overhead_with_a_custom_sizeof():
+    class CacheList(list):
+        def __sizeof__(self):
+            return list.__sizeof__(self) + sum(item.nbytes for item in self)
+
+    cache = CacheList()
+    pipeline = Pipeline([lambda value: cache])
+    before = pipeline.memory_snapshot()
+    before_list_size = list.__sizeof__(cache)
+    data = np.empty(16 * 1024, dtype=np.uint8)
+    cache.extend([data] * 4096)
+    after = pipeline.memory_snapshot()
+
+    expected = data.nbytes + list.__sizeof__(cache) - before_list_size
+    assert after.numpy_storage_bytes == data.nbytes
+    assert expected <= after.known_bytes - before.known_bytes < expected + data.nbytes
+
+
 def test_snapshot_counts_retained_string_keys():
     class Cache:
         def __init__(self, key: str):
