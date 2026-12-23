@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 
 from ml_pipes.pipeline import Pipeline
-from ml_pipes.tracing import MemoryFootprint
+from ml_pipes.tracing import MemoryFootprint, TraceCollector, TracingConfig
 
 __all__ = ["PipelineMemorySnapshot", "snapshot_pipeline_memory"]
 
@@ -157,10 +157,21 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
         else:
             known_bytes += _shallow_size(value)
 
-        if isinstance(value, Pipeline):
-            pending.append(value.operators)
+        if issubclass(value_type, Pipeline):
+            state = Pipeline.__dict__["__dict__"].__get__(value)
+            if id(state) not in seen:
+                seen.add(id(state))
+                known_bytes += _shallow_size(state)
+                for name, attribute in state.items():
+                    if name not in ("_trace_collector", "_tracing_config"):
+                        pending.extend((name, attribute))
+            # The remaining direct references include any slots added by a subclass.
+            pending.extend(
+                ref for ref in get_referents(value)
+                if ref is not state and not issubclass(type(ref), (TraceCollector, TracingConfig))
+            )
             continue
-        if isinstance(value, FunctionType):
+        if value_type is FunctionType:
             pending.extend(
                 ref for ref in get_referents(value)
                 if ref is not value.__globals__ and ref is not value.__builtins__
@@ -176,7 +187,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             if np.ndarray.flags.__get__(value).owndata:
                 # Count owned data through the range union.
                 known_bytes -= np.ndarray.nbytes.__get__(value)
-        elif isinstance(value, np.void) and value.base is not None:
+        elif issubclass(value_type, np.void) and value.base is not None:
             # getsizeof includes the record's bytes even when they belong to its base.
             known_bytes -= value.nbytes
         elif value_type is memoryview:

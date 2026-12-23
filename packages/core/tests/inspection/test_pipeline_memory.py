@@ -11,6 +11,7 @@ import pytest
 from ml_pipes.collectors import CaptureCollector
 from ml_pipes.core import Pipeline, embed
 from ml_pipes.memory import _buffer_bytes, snapshot_pipeline_memory
+from ml_pipes.tracing import TracingConfig
 
 
 _unrelated_array: np.ndarray
@@ -130,6 +131,47 @@ def test_snapshot_counts_shared_backing_array_once_across_embedded_pipelines():
 
     pipeline = Pipeline([embed(build(shared[:100])), embed(build(shared[100:200]))])
     assert snapshot_pipeline_memory(pipeline).numpy_storage_bytes == shared.nbytes
+
+
+@pytest.mark.parametrize("embedded", [False, True], ids=["direct", "embedded"])
+def test_snapshot_counts_pipeline_subclass_caches_and_excludes_tracing(embedded):
+    class CachedPipeline(Pipeline):
+        __slots__ = ("slot_cache", "_trace_collector")
+
+        def __call__(self, size: int) -> int:
+            self.cache = np.empty(size, dtype=np.uint8)
+            self.slot_cache = np.empty(64, dtype=np.uint8)
+            return super().__call__(size)
+
+    child = CachedPipeline([lambda value: value])
+    collector = CaptureCollector()
+    collector.cache = np.empty(4096, dtype=np.uint8)
+    child.set_tracing(collector)
+    config = TracingConfig()
+    config.cache = np.empty(4096, dtype=np.uint8)
+    child._tracing_config = config
+    pipeline = Pipeline([embed(child) if embedded else child])
+    size = 1024**2
+
+    assert pipeline.memory_snapshot().numpy_storage_bytes == 0
+    assert pipeline(size) == size
+    assert pipeline.memory_snapshot().numpy_storage_bytes == size + 64
+    assert child.memory_snapshot().numpy_storage_bytes == size + 64
+
+
+def test_snapshot_walks_lazy_proxy_state_without_reading_its_class_descriptor():
+    class LazyProxy:
+        def __init__(self):
+            self.cache = np.empty(4096, dtype=np.uint8)
+
+        @property
+        def __class__(self):
+            pytest.fail("snapshot accessed a lazy proxy's __class__ descriptor")
+
+    proxy = LazyProxy()
+    pipeline = Pipeline([lambda value: proxy])
+
+    assert pipeline.memory_snapshot().numpy_storage_bytes == proxy.cache.nbytes
 
 
 @pytest.mark.parametrize("dtype", [object, [("image", object)]], ids=["plain", "structured"])
