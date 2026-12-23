@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from mmap import mmap
+from mmap import ACCESS_READ, mmap
 from sys import getsizeof
 
 import numpy as np
@@ -149,6 +149,25 @@ def test_snapshot_counts_mapped_storage_through_either_numpy_constructor(tmp_pat
         sizes = snapshot_size(first), snapshot_size(second), snapshot_size(first, second)
         del first, second
         assert sizes == (4096, 4096, 4096)
+
+
+def test_snapshot_counts_a_retained_mapping_once_with_or_without_a_numpy_view(tmp_path):
+    size = 16 * 1024
+    path = tmp_path / "cache.bin"
+    path.write_bytes(bytes(size))
+    retained = []
+    pipeline = Pipeline([lambda value: retained])
+    before = pipeline.memory_snapshot()
+
+    with path.open("rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as mapping:
+        retained.append(mapping)
+        direct = pipeline.memory_snapshot()
+        retained.append(np.frombuffer(mapping, dtype=np.uint8))
+        with_view = pipeline.memory_snapshot()
+        retained.clear()
+
+    assert size <= direct.known_bytes - before.known_bytes < 2 * size
+    assert 0 < with_view.known_bytes - direct.known_bytes < size
 
 
 def test_owning_numpy_array_counts_its_allocation_with_overlapping_strides():

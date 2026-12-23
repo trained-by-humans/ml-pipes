@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import builtins
+import ctypes
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -171,6 +173,23 @@ def test_released_memoryview_does_not_count_a_siblings_buffer():
         view.release()
         assert memory._buffer_bytes(view) == 0
         assert memory._buffer_bytes(sibling) == 64
+
+
+def test_ownerless_memoryview_counts_live_storage_and_numpy_aliases():
+    storage = bytearray(64)
+    address = ctypes.addressof((ctypes.c_char * len(storage)).from_buffer(storage))
+    make_view = ctypes.pythonapi["PyMemoryView_FromMemory"]
+    make_view.argtypes = (ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int)
+    make_view.restype = ctypes.py_object
+    view = make_view(address, len(storage), 0x100)  # PyBUF_READ
+    assert view.obj is None
+
+    array = np.frombuffer(view, dtype=np.uint8)
+    result = Pipeline([lambda value: (array, view)]).inspect(view, capture_input=False)
+
+    assert result.spans[0].memory_footprint == MemoryFootprint(64, 0, 64)
+    assert memory._buffer_bytes(view[::2]) == 63
+    assert memory._buffer_bytes((array, view, storage)) == 64
 
 
 def test_masked_array_handoff_counts_both_data_and_mask_once():
@@ -443,6 +462,23 @@ def test_inspection_preserves_snapshots_when_memory_measurements_fail(monkeypatc
 
     assert [span.output_value for span in result.spans] == [bytes(4), blocked, bytes(8), bytes(16)]
     assert [span.memory_footprint for span in result.spans] == [None, None, None, MemoryFootprint(16, 0, 24)]
+
+
+def test_inspection_preserves_snapshots_when_the_memory_backend_cannot_load(monkeypatch):
+    import_module = builtins.__import__
+
+    def import_with_unavailable_memory(name, *args, **kwargs):
+        if name == "ml_pipes.memory":
+            raise PermissionError("memory backend unavailable")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_with_unavailable_memory)
+    pipeline = Pipeline([PerItem(), len, CollectItems(), lambda values: sum(values)])
+
+    result = pipeline.inspect([b"aa", b"bbb"])
+
+    assert [span.output_value for span in result.spans] == [[b"aa", b"bbb"], [2, 3], [2, 3], 5]
+    assert all(span.memory_footprint is None for span in result.spans)
 
 
 def test_printed_step_input_is_unavailable_after_an_unmeasured_handoff(monkeypatch, capsys):

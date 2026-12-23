@@ -266,15 +266,18 @@ class Pipeline(Generic[InputT, OutputT]):
         start, end = region if region is not None else (0, len(self.operators))
         context = Context()
         current = value
-        capture_memory = cfg is not None and cfg.capture_memory
         last_step = None
         t_start = time.perf_counter()
         trace.start_time = t_start
         try:
-            if capture_memory:
-                from ml_pipes.memory import _buffer_bytes
-
-                trace.input_bytes = _buffer_bytes(value)
+            if cfg is not None and cfg.capture_memory:
+                try:
+                    from ml_pipes.memory import _buffer_bytes
+                except Exception:
+                    _log.debug("Could not load memory measurements", exc_info=True)
+                    cfg = replace(cfg, capture_memory=False)
+                else:
+                    trace.input_bytes = _buffer_bytes(value)
             i = start
             while i < end:
                 last_step = i
@@ -292,7 +295,7 @@ class Pipeline(Generic[InputT, OutputT]):
             end_time = time.perf_counter()
             trace.total_duration_s = end_time - t_start
 
-        if capture_memory and last_step is not None:
+        if cfg is not None and cfg.capture_memory and last_step is not None:
             label = self._label_for(last_step)
             for span in reversed(trace.spans):
                 if span.label == label:

@@ -10,6 +10,7 @@ from ctypes import c_void_p, py_object, pythonapi
 from dataclasses import dataclass
 from gc import get_referents
 from inspect import getattr_static
+from mmap import mmap
 from sys import getsizeof
 from types import (
     BuiltinFunctionType,
@@ -105,6 +106,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
     known_bytes = 0
     numpy_storage = _BufferStorage()
     python_storage = _BufferStorage()
+    exposed_storage = _BufferStorage()
 
     while pending:
         value = pending.pop()
@@ -136,13 +138,23 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
         elif isinstance(value, np.void) and value.base is not None:
             # getsizeof includes the record's bytes even when they belong to its base.
             known_bytes -= value.nbytes
+        elif type(value) is memoryview:
+            exposed_storage._add_ownerless_view_range(value)
+        elif issubclass(type(value), mmap):
+            exposed_storage._add_exported_range(value)
         else:
             python_storage._add_builtin_range(value)
         pending.extend(_stored_references(value))
 
     # Python exporters already include their storage in getsizeof.
-    numpy_storage_bytes = _BufferStorage.merge(numpy_storage, python_storage).size() - python_storage.size()
-    return PipelineMemorySnapshot(known_bytes + numpy_storage_bytes, numpy_storage_bytes)
+    python_storage_bytes = python_storage.size()
+    storage = _BufferStorage.merge(numpy_storage, python_storage)
+    storage_bytes = storage.size()
+    numpy_storage_bytes = storage_bytes - python_storage_bytes
+    if exposed_storage.ranges:
+        storage.ranges.update(exposed_storage.ranges)
+        storage_bytes = storage.size()
+    return PipelineMemorySnapshot(known_bytes + storage_bytes - python_storage_bytes, numpy_storage_bytes)
 
 
 class _BufferStorage:
@@ -169,7 +181,9 @@ class _BufferStorage:
                 if not issubclass(type(base), _BUFFER_TYPES):
                     # A native owner can expose storage only through the array.
                     self._add_array_range(value)
-            elif value_type is not memoryview and not self._add_builtin_range(value):
+            elif value_type is memoryview:
+                self._add_ownerless_view_range(value)
+            elif not self._add_builtin_range(value):
                 self._add_exported_range(value)
 
             # Stored references also include buffers in array subclass state.
@@ -206,6 +220,16 @@ class _BufferStorage:
         with view:
             if view.c_contiguous and view.nbytes:
                 self._add_array_range(np.frombuffer(view, dtype=np.uint8))
+
+    def _add_ownerless_view_range(self, view: memoryview) -> None:
+        try:
+            if view.obj is not None:
+                return
+        except ValueError:
+            return  # The view has already been released.
+        array_view = np.asarray(view)
+        if not array_view.flags.owndata:
+            self._add_array_range(array_view)
 
     def _add_array_range(self, value: np.ndarray) -> None:
         nbytes = np.ndarray.nbytes.__get__(value)
