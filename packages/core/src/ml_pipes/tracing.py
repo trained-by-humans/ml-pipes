@@ -322,8 +322,8 @@ class TraceCollector(ABC):
     def on_trace(self, trace: InvocationTrace) -> None: ...
 
 
-class _NoOpSpanList(tuple):
-    """An empty span collection that discards appends."""
+class _NoOpCollection(tuple):
+    """An empty sequence that discards appended values."""
     def append(self, _: Any) -> None:
         pass
 
@@ -331,7 +331,7 @@ class _NoOpSpanList(tuple):
 class _NoOpTrace:
     """Transient execution state for a trace that discards its spans."""
     def __init__(self, batch_size: int | None = None) -> None:
-        self.spans: Any = _NoOpSpanList()
+        self.spans: Any = _NoOpCollection()
         self.total_duration_s: float = 0.0
         self.batch_size = batch_size
 

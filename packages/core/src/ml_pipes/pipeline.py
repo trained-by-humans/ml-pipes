@@ -289,10 +289,9 @@ class Pipeline(Generic[InputT, OutputT]):
             trace.total_duration_s = end_time - t_start
 
         if capture_memory:
-            output_bytes = trace.input_bytes
+            output_bytes: int | None = None
             for span in reversed(trace.spans):
                 if span.error:
-                    output_bytes = None
                     break
                 if span.memory_footprint is not None:
                     output_bytes = span.memory_footprint.output_bytes

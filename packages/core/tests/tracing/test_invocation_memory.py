@@ -160,7 +160,8 @@ def test_initial_size_is_measured_once_and_final_size_is_reused(monkeypatch, ste
 
     trace = collector.last_trace
     assert readings == [8]
-    assert trace.input_bytes == trace.output_bytes == 8
+    assert trace.input_bytes == 8
+    assert trace.output_bytes == (8 if steps else None)
     assert trace.peak_invocation_memory == ((8, "0:Store") if steps else None)
 
 
