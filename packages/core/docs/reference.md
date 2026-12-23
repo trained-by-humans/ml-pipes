@@ -13,7 +13,7 @@ package catalogs, see
 | `ml_pipes.standard` | Owns the generic reusable operators listed below. |
 | `ml_pipes.tracing` | Provides `InvocationTrace`, `StepSpan`, and [handoff memory measurements used by inspection](../../../docs/inspection.md#what-inspection-captures). |
 | `ml_pipes.collectors` | Provides collectors for [timing, throughput, and process memory](../../../docs/tracing.md#built-in-collectors). |
-| `ml_pipes.memory` | Provides [on-demand pipeline memory snapshots](../../../docs/tracing.md#pipeline-memory-snapshots). |
+| `ml_pipes.memory` | Provides [on-demand pipeline memory snapshots](../../../docs/performance.md#pipeline-memory). |
 
 ## Core Pipeline Primitives
 

@@ -347,3 +347,55 @@ Thread 1: [item1, item2, item3]       ─┐                                    
 Thread 2: [item4, item5, ..., item8]  ─┼─ Batch(size=8) → Infer → UnBatch ───┼─ [result4, result5, ..., result8]
 Thread 3: [...]                       ─┘                                      └─ [...]
 ```
+
+## Measuring and analyzing memory
+
+When comparing batch sizes or worker counts, measure what the pipeline retains
+between calls, which buffers are live at step boundaries, and how much resident
+memory the whole process uses.
+
+### Pipeline memory
+
+Pipeline memory is the storage held by the loaded operators between calls. Use
+`pipeline.memory_snapshot()` to record checkpoints after setup, warmup, and a
+run.
+
+```python
+initialized = pipeline.memory_snapshot()
+pipeline(warmup_input)
+warmed_up = pipeline.memory_snapshot()
+for value in inputs:
+    pipeline(value)
+finished = pipeline.memory_snapshot()
+
+warmup_growth_bytes = warmed_up.known_bytes - initialized.known_bytes
+retained_growth_bytes = finished.known_bytes - warmed_up.known_bytes
+```
+
+`known_bytes` estimates Python-visible storage reachable from the operator
+graph, including embedded pipelines. It counts shared objects and NumPy
+backing arrays once. `numpy_storage_bytes` is the NumPy-owned portion of that
+total. The snapshot follows captured function state and the backing buffers of
+NumPy views. Module globals, attached collectors, and native allocations
+hidden behind bindings such as ONNX Runtime session pools fall outside the
+estimate.
+
+See the [`ml_pipes.memory` implementation](https://github.com/trained-by-humans/ml-pipes/blob/main/packages/core/src/ml_pipes/memory.py).
+
+### Invocation memory
+
+Invocation memory is the buffer storage live at a step handoff. Run
+`pipeline.inspect(value)` to measure it for one call. The result
+reports the output and context sizes and the handoff total, counting shared
+buffers once.
+
+See [What Inspection Captures](inspection.md#what-inspection-captures).
+
+### Process memory monitoring
+
+Process memory monitoring measures resident RAM for the whole process. Attach a
+`ResourceCollector` with `pipeline.set_tracing(collector)` to sample it during
+execution. The collector reports sampled peak RSS for individual calls and for
+the monitoring session.
+
+See [Process resources](tracing.md#process-resources).

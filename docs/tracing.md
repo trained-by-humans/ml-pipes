@@ -70,12 +70,13 @@ See [What Inspection Captures](inspection.md#what-inspection-captures).
 The pipeline uses `PendingSpan` to trace lazy execution. A lazy region creates
 one for its outer boundary when it returns an iterator. The enclosed steps run
 as a consumer requests items.
+
 The region fills in the timing and any child trace when the iterator is
 exhausted or closed, or when an enclosed step raises an exception. When the
 pipeline call ends, tracing freezes the `PendingSpan` into a regular
 `StepSpan`.
 
-For example this call returns an iterator in `items` and leaves it unconsumed.
+This call returns an iterator in `items` and leaves it unconsumed.
 
 ```python
 from ml_pipes.collectors import PrintCollector
@@ -83,9 +84,9 @@ from ml_pipes.core import Pipeline
 from ml_pipes.standard import LazyPerItem, Map, StreamItems
 
 pipeline = Pipeline([
-  LazyPerItem(),
-  Map(lambda item: item * 2),
-  StreamItems()
+    LazyPerItem(),
+    Map(lambda item: item * 2),
+    StreamItems(),
 ])
 pipeline.set_tracing(PrintCollector())
 items = pipeline([1, 2, 3])
@@ -96,8 +97,31 @@ items = pipeline([1, 2, 3])
   total                             0.04ms
 ```
 
-As shown above for an unconsumed iterator, the frozen trace shows only the
-region's outer span. Later iteration happens outside that trace.
+The frozen trace shows only the region's outer span. Iteration after the call
+returns happens outside that trace.
+
+Append `Take(2)` after `StreamItems()` to collect the first two items and close
+the iterator before the pipeline returns.
+
+```python
+from ml_pipes.standard import Take
+
+pipeline.extend([Take(2)])
+print(pipeline([1, 2, 3]))
+```
+
+```text
+  0:LazyPerItem                     0.04ms  (35.5%)  attributes={'seen': 2, 'emitted': 2, 'dropped': 0, 'closed_early': True}
+    ↳ child trace:
+      1:Map                             0.02ms  (83.8%)  attributes={'dropped': 0}
+      total                             0.02ms
+  3:Take                            0.10ms  (85.8%)
+  total                             0.11ms
+[2, 4]
+```
+
+The single `1:Map` row summarizes the two items the region processed.
+`closed_early=True` shows that `Take(2)` closed the stream before exhaustion.
 
 ## When Traces Are Useful
 
@@ -178,30 +202,6 @@ Share one collector across pipelines in the same process to use the same
 samples. Exit the context manager or call `stop()` when sampling is finished.
 Subsequent summaries can still read current or post-GC RSS while the recorded
 session CPU and peaks stay fixed.
-
-### Pipeline memory snapshots
-
-Take snapshots between calls to see how much known storage the pipeline keeps
-after setup, warmup, and execution.
-
-```python
-initialized = pipeline.memory_snapshot()
-pipeline(warmup_input)
-warmed_up = pipeline.memory_snapshot()
-for value in inputs:
-    pipeline(value)
-finished = pipeline.memory_snapshot()
-
-retained_growth_bytes = finished.known_bytes - warmed_up.known_bytes
-```
-
-`known_bytes` estimates Python-visible storage reachable from the operator
-graph, including embedded pipelines. It counts shared objects and NumPy
-backing arrays once. `numpy_storage_bytes` is the NumPy-owned portion of that
-total. The snapshot follows captured function state and the backing buffers of
-NumPy views. Module globals, attached collectors, and native allocations
-hidden behind bindings such as ONNX Runtime session pools fall outside the
-estimate. Use process RSS for the broader process footprint.
 
 ## Creating Custom Collectors
 

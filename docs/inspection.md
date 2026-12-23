@@ -1,7 +1,8 @@
 # Inspection
 
-Inspection runs a pipeline once and captures step outputs and buffer sizes.
-Use [tracing](tracing.md) for timings, failures, and ongoing monitoring.
+Inspection runs a pipeline once and captures step timings, buffer sizes, and
+output snapshots. Use [tracing](tracing.md) for ongoing monitoring of timings
+and failures.
 
 ## Quick Example
 
@@ -48,7 +49,7 @@ For a complete runnable inspection example, see
 Use inspection when you want to:
 
 - understand how the pipeline mutates data at each boundary
-- see where buffer usage grows
+- measure the memory footprint of a pipeline invocation
 - identify the stage at which an unwanted change was introduced or the result
   began to drift from expectations
 - double-check important stages to make sure they are working as expected
@@ -91,10 +92,13 @@ PipelineInspector().show(saved_result)
 
 ## What Inspection Captures
 
-Inspection builds on the steps, timings, and failures recorded by tracing. It
-also snapshots the pipeline input and each successful step's output so you can
-see what passed through the pipeline. Region output snapshots appear at the
-closing boundary. Pass `capture_input=False` to omit the initial input snapshot.
+Inspection builds on the step information recorded by tracing. It snapshots
+each successful step's output so you can see what passed through the pipeline.
+Region output snapshots appear at the closing boundary.
+
+> [!TIP]
+> Inspection also captures the pipeline input. Pass `capture_input=False` to
+> omit the initial input snapshot.
 
 Inspection also measures the data buffers live at each step boundary, such as
 byte arrays and NumPy arrays. The measurements are in bytes.
@@ -110,9 +114,10 @@ the image contributes once to the total. Read the measurements through each
 step's `memory_footprint` in `result.spans`. For process-wide memory, see
 [Process resources](tracing.md#process-resources).
 
-Inspection describes iterators without consuming them. An unconsumed lazy
-region shows only its outer handoff. If a later step materializes the items,
-inspection captures and measures them there. See [Pending Spans](tracing.md#pending-spans).
+> [!CAUTION]
+> Inspection describes iterators without consuming them. An unconsumed lazy
+> region shows only its outer handoff. If a later step materializes the items,
+> inspection captures and measures them there. See [Pending Spans](tracing.md#pending-spans).
 
 ## How Inspection Works
 
