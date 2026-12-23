@@ -7,7 +7,7 @@ import weakref
 from array import array
 from collections.abc import Callable, Iterator, Mapping
 from ctypes import Array as CtypesArray
-from ctypes import c_void_p, py_object, pythonapi
+from ctypes import Structure, Union, c_void_p, py_object, pythonapi
 from dataclasses import dataclass
 from gc import get_referents
 from inspect import getattr_static
@@ -150,7 +150,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             known_bytes -= value.nbytes
         elif value_type is memoryview:
             exposed_storage._add_ownerless_view_range(value)
-        elif issubclass(value_type, (mmap, CtypesArray)):
+        elif issubclass(value_type, (mmap, CtypesArray, Structure, Union)):
             exposed_storage._add_exported_range(value)
         else:
             python_storage._add_builtin_range(value)

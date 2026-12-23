@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ctypes import create_string_buffer
+from ctypes import Structure, Union, c_uint8, create_string_buffer
 from io import BytesIO
 from mmap import ACCESS_READ, mmap
 from sys import getsizeof
@@ -188,13 +188,21 @@ def test_snapshot_counts_a_retained_mapping_once_with_or_without_a_numpy_view(tm
     assert 0 < with_view.known_bytes - direct.known_bytes < size
 
 
-def test_snapshot_counts_a_retained_ctypes_buffer_once_with_or_without_a_numpy_view():
+@pytest.mark.parametrize("record_type", [None, Structure, Union], ids=["array", "structure", "union"])
+def test_snapshot_counts_a_retained_ctypes_buffer_once_with_or_without_a_numpy_view(record_type):
     size = 16 * 1024
+    if record_type is None:
+        buffer = create_string_buffer(size)
+    else:
+        class Cache(record_type):
+            _fields_ = [("data", c_uint8 * size)]
+
+        buffer = Cache()
+
     retained = []
     pipeline = Pipeline([lambda value: retained])
     before = pipeline.memory_snapshot()
 
-    buffer = create_string_buffer(size)
     retained.append(buffer)
     direct = pipeline.memory_snapshot()
     retained.append(np.frombuffer(buffer, dtype=np.uint8))
