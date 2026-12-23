@@ -174,6 +174,10 @@ with ResourceCollector(print_invocation=True) as collector:
 `last_report` describes the latest call. `summary()` describes the monitoring
 session. Set `print_invocation=True` to print metrics as calls finish.
 
+Create a separate `ResourceCollector` inside each worker process. Using an
+inherited collector in a forked worker raises `RuntimeError`. During a traced
+call, the pipeline logs the collector error and returns its result.
+
 | Field | Where it appears | What it measures |
 |---|---|---|
 | `rss_peak_bytes` | Both | Highest sampled resident RAM (RSS), in bytes |

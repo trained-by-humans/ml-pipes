@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import nullcontext
 from threading import Event
@@ -88,6 +89,36 @@ def test_collector_checks_psutil_at_instantiation(monkeypatch):
     monkeypatch.setitem(sys.modules, "psutil", None)
     with pytest.raises(ImportError, match="pip install psutil"):
         ResourceCollector()
+
+
+def test_inherited_collector_is_rejected_before_taking_locks(monkeypatch, caplog):
+    class InheritedLock:
+        def __enter__(self):
+            pytest.fail("cross-process use tried to acquire an inherited lock")
+
+        def __exit__(self, *_):
+            pass
+
+    _mock_psutil(monkeypatch, lambda: 1024)
+    _mock_thread_start_failure(monkeypatch)
+    pid = os.getpid()
+    pipeline = Pipeline([lambda value: value + 1])
+
+    with ResourceCollector() as collector:
+        pipeline.set_tracing(collector)
+        with monkeypatch.context() as child:
+            child.setattr(resource_collector, "getpid", lambda: pid + 1)
+            child.setattr(collector, "_lock", InheritedLock())
+            child.setattr(collector._monitor, "_lock", InheritedLock())
+
+            for action in (collector.summary, collector.stop, collector.__enter__):
+                with pytest.raises(RuntimeError, match="Create a new ResourceCollector in the worker process"):
+                    action()
+
+            assert pipeline(7) == 8
+            assert "Create a new ResourceCollector in the worker process" in caplog.text
+
+        assert collector.summary().rss_current_bytes == 1024
 
 
 @pytest.mark.parametrize("print_invocation", [False, True])

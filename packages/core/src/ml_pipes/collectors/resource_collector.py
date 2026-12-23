@@ -4,6 +4,7 @@ import gc
 from collections import deque
 from dataclasses import dataclass
 from math import isfinite
+from os import getpid
 from threading import TIMEOUT_MAX, Event, Lock, Thread
 from time import perf_counter
 from typing import Callable, NamedTuple, TypeVar
@@ -168,7 +169,8 @@ class ResourceSummary:
 class ResourceCollector(SerialCollector):
     """Sample process RSS, CPU time, and thread count for received traces.
 
-    Use as a context manager or call stop() when finished sampling.
+    Create a separate collector in each process. Use as a context manager or
+    call stop() when finished sampling.
     """
 
     def __init__(
@@ -217,7 +219,19 @@ class ResourceCollector(SerialCollector):
 
         self.last_report: ResourceReport | None = None
         self._print_invocation = print_invocation
+        self._pid = getpid()
         self._monitor = _ResourceMonitor(read_sample, sample_interval_s, history_s)
+
+    def _check_process(self) -> None:
+        if getpid() != self._pid:
+            raise RuntimeError(
+                "ResourceCollector was created in another process. "
+                "Create a new ResourceCollector in the worker process."
+            )
+
+    def on_trace(self, trace: InvocationTrace) -> None:
+        self._check_process()
+        super().on_trace(trace)
 
     def _collect(self, trace: InvocationTrace) -> None:
         start = trace.start_time
@@ -239,6 +253,7 @@ class ResourceCollector(SerialCollector):
         Once sampling stops, checkpoints still read current RSS while session
         CPU totals and peaks stay fixed at the final sample.
         """
+        self._check_process()
         current, usage = self._monitor.read_checkpoint()
         after_gc = None
         if collect_gc:
@@ -256,9 +271,11 @@ class ResourceCollector(SerialCollector):
 
     def stop(self) -> None:
         """Take a final session sample, then stop and join the sampling thread."""
+        self._check_process()
         self._monitor.stop()
 
     def __enter__(self) -> ResourceCollector:
+        self._check_process()
         return self
 
     def __exit__(self, *_: object) -> None:
