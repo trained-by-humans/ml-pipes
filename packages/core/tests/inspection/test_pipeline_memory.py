@@ -107,6 +107,20 @@ def test_snapshot_counts_buffers_retained_by_object_arrays_once(dtype):
     assert snapshot.known_bytes >= snapshot.numpy_storage_bytes
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["plain", "structured-subarray"])
+def test_snapshot_counts_buffers_retained_by_dtype_metadata(nested):
+    lookup = np.empty(4096, dtype=np.uint8)
+    dtype = np.dtype(np.uint8, metadata={"lookup": lookup, "view": lookup[1:]})
+    if nested:
+        dtype = np.dtype([("values", dtype, (2,))])
+    array = np.empty(4, dtype=dtype)
+    pipeline = Pipeline([lambda value: array])
+
+    snapshot = pipeline.memory_snapshot()
+
+    assert snapshot.numpy_storage_bytes == array.nbytes + lookup.nbytes
+
+
 def test_snapshot_counts_buffers_retained_by_a_record_scalar():
     records = np.empty(2, dtype=[("image", object)])
     image = np.empty(4096, dtype=np.uint8)

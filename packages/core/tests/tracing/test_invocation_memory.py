@@ -144,6 +144,18 @@ def test_object_array_handoff_counts_referenced_buffers_once():
     assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
 
 
+def test_handoff_deduplicates_buffers_shared_by_dtype_metadata_and_context():
+    lookup = np.empty(4096, dtype=np.uint8)
+
+    def build_array(value):
+        dtype = np.dtype(np.uint8, metadata={"lookup": value})
+        return np.empty(4, dtype=dtype)
+
+    result = Pipeline([Store("lookup"), build_array]).inspect(lookup, capture_input=False)
+
+    assert result.spans[-1].memory_footprint == MemoryFootprint(4100, 4096, 4100)
+
+
 def test_structured_array_handoff_counts_nested_object_fields_once():
     payload = np.empty(4096, dtype=np.uint8)
     records = np.zeros(1, dtype=[("record", [("images", object, (2,)), ("count", "i4")])])

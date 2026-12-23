@@ -76,12 +76,24 @@ def _stored_references(value: object) -> list[object]:
     if issubclass(value_type, dict):
         # CPython can omit keys from the GC traversal of string-key dictionaries.
         references.extend(dict.keys(value))
-    elif issubclass(value_type, np.ndarray) and np.ndarray.dtype.__get__(value).hasobject:
-        base = np.ndarray.base.__get__(value)
-        if not issubclass(type(base), np.ndarray) or not np.ndarray.dtype.__get__(base).hasobject:
-            # NumPy stores these Python references outside the GC traversal.
-            references.extend(_array_object_references(np.ndarray.view(value, type=np.ndarray)))
+    elif issubclass(value_type, np.ndarray):
+        dtype = np.ndarray.dtype.__get__(value)
+        references.append(dtype)
+        if dtype.hasobject:
+            base = np.ndarray.base.__get__(value)
+            if not issubclass(type(base), np.ndarray) or not np.ndarray.dtype.__get__(base).hasobject:
+                # NumPy stores these Python references outside the GC traversal.
+                references.extend(_array_object_references(np.ndarray.view(value, type=np.ndarray)))
+    elif issubclass(value_type, np.dtype):
+        # NumPy exposes metadata and fields through proxies around the stored dictionaries.
+        for mapping in (value.metadata, value.fields):
+            if mapping is not None:
+                references.extend(get_referents(mapping))
+        subdtype = value.subdtype
+        if subdtype is not None:
+            references.append(subdtype[0])
     elif issubclass(value_type, np.void):
+        references.append(value.dtype)
         if value.base is not None:
             references.append(value.base)
         elif value.dtype.hasobject:
