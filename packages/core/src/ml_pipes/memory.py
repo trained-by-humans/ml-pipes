@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import weakref
 from array import array
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from ctypes import c_void_p, py_object, pythonapi
 from dataclasses import dataclass
 from gc import get_referents
+from inspect import getattr_static
 from sys import getsizeof
 from types import (
     BuiltinFunctionType,
@@ -16,6 +18,7 @@ from types import (
     MethodType,
     ModuleType,
     TracebackType,
+    WrapperDescriptorType,
 )
 from typing import Any
 
@@ -29,15 +32,33 @@ __all__ = ["PipelineMemorySnapshot", "snapshot_pipeline_memory"]
 _EXCLUDED_TYPES = (type, ModuleType, CodeType, FrameType, TracebackType, weakref.ReferenceType, *weakref.ProxyTypes)
 _PAYLOAD_EXCLUDED_TYPES = (*_EXCLUDED_TYPES, FunctionType, MethodType, BuiltinFunctionType, Iterator)
 _SCALAR_TYPES = (type(None), bool, int, float, complex, str)
-_PYTHON_BUFFER_TYPES = (bytes, bytearray, array)
-_BUFFER_TYPES = (*_PYTHON_BUFFER_TYPES, np.ndarray, memoryview)
+_BUFFER_TYPES = (bytes, bytearray, array, np.ndarray, memoryview)
+_HAS_PYTHON_BUFFER_HOOKS = hasattr(bytes, "__buffer__")
+
+
+def _buffer_address_function(name: str) -> Callable[[object], int]:
+    # Use a separate ctypes binding so callers can configure their own signatures.
+    address = pythonapi[name]
+    address.argtypes = (py_object,)
+    address.restype = c_void_p
+    return address
+
+
+_BYTES_ADDRESS = _buffer_address_function("PyBytes_AsString")
+_BYTEARRAY_ADDRESS = _buffer_address_function("PyByteArray_AsString")
 
 
 def _stored_references(value: object) -> list[object]:
     references = get_referents(value)
-    if issubclass(type(value), dict):
+    value_type = type(value)
+    if issubclass(value_type, dict):
         # CPython can omit keys from the GC traversal of string-key dictionaries.
         references.extend(dict.keys(value))
+    elif issubclass(value_type, np.ndarray) and np.ndarray.dtype.__get__(value).kind == "O":
+        base = np.ndarray.base.__get__(value)
+        if not issubclass(type(base), np.ndarray) or np.ndarray.dtype.__get__(base).kind != "O":
+            # NumPy stores these Python references outside the GC traversal.
+            references.extend(np.ndarray.flat.__get__(value))
     return references
 
 
@@ -90,7 +111,6 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
 class _BufferStorage:
     def __init__(self, value: object = None) -> None:
         self.seen: set[int] = set()
-        self.python_bytes: dict[int, int] = {}
         self.ranges: set[tuple[int, int]] = set()
         if value is not None:
             self.add(value)
@@ -105,16 +125,14 @@ class _BufferStorage:
                 continue
             self.seen.add(identity)
 
-            if value_type in _PYTHON_BUFFER_TYPES:
-                # A native NumPy view can share this address through an opaque owner.
-                self._add_array_range(np.frombuffer(value, dtype=np.uint8))
-            elif issubclass(value_type, bytes):
-                # Use the built-in sizing methods for subclasses, which can override buffer export.
-                self.python_bytes[identity] = bytes.__len__(value)
+            # Read built-in storage addresses directly, including on subclasses.
+            if issubclass(value_type, bytes):
+                self._add_range(_BYTES_ADDRESS(value), bytes.__len__(value))
             elif issubclass(value_type, bytearray):
-                self.python_bytes[identity] = bytearray.__len__(value)
+                self._add_range(_BYTEARRAY_ADDRESS(value), bytearray.__len__(value))
             elif issubclass(value_type, array):
-                self.python_bytes[identity] = array.__len__(value) * array.itemsize.__get__(value)
+                start, length = array.buffer_info(value)
+                self._add_range(start, length * array.itemsize.__get__(value))
             elif value_type is memoryview:
                 try:
                     pending.append(value.obj)
@@ -128,9 +146,7 @@ class _BufferStorage:
                     issubclass(type(base), _BUFFER_TYPES) or get_referents(base)
                 ):
                     # A native owner can expose storage only through the array.
-                    flags = np.ndarray.flags.__get__(value)
-                    if flags.owndata or flags.c_contiguous or flags.f_contiguous:
-                        self._add_array_range(value)
+                    self._add_array_range(value)
             else:
                 self._add_exported_range(value)
 
@@ -138,6 +154,14 @@ class _BufferStorage:
             pending.extend(_stored_references(value))
 
     def _add_exported_range(self, value: object) -> None:
+        if _HAS_PYTHON_BUFFER_HOOKS:
+            # Acquiring or releasing a view can run Python code on Python 3.12+.
+            buffer = getattr_static(type(value), "__buffer__", None)
+            if not isinstance(buffer, WrapperDescriptorType) or buffer.__name__ != "__buffer__":
+                return
+            release = getattr_static(type(value), "__release_buffer__", buffer)
+            if not isinstance(release, WrapperDescriptorType):
+                return
         try:
             view = memoryview(value)
         except Exception:
@@ -148,13 +172,21 @@ class _BufferStorage:
                 self._add_array_range(np.frombuffer(view, dtype=np.uint8))
 
     def _add_array_range(self, value: np.ndarray) -> None:
-        size = np.ndarray.nbytes.__get__(value)
+        if not np.ndarray.nbytes.__get__(value):
+            return
+        start = stop = np.ndarray.__array_interface__.__get__(value)["data"][0]
+        for length, stride in zip(np.ndarray.shape.__get__(value), np.ndarray.strides.__get__(value)):
+            offset = (length - 1) * stride
+            start += min(0, offset)
+            stop += max(0, offset)
+        self.ranges.add((start, stop + np.ndarray.itemsize.__get__(value)))
+
+    def _add_range(self, start: int, size: int) -> None:
         if size:
-            start = np.ndarray.__array_interface__.__get__(value)["data"][0]
             self.ranges.add((start, start + size))
 
     def size(self) -> int:
-        total = sum(self.python_bytes.values())
+        total = 0
         end = 0
         for start, stop in sorted(self.ranges):
             total += max(0, stop - max(start, end))
@@ -166,7 +198,6 @@ class _BufferStorage:
         merged = _BufferStorage()
         for storage in storages:
             merged.seen.update(storage.seen)
-            merged.python_bytes.update(storage.python_bytes)
             merged.ranges.update(storage.ranges)
         return merged
 

@@ -97,6 +97,42 @@ def test_mapped_bytes_are_counted_once_across_buffer_and_array_views(tmp_path):
     assert memory._buffer_bytes((mapped, mapped[:16])) == 4096
 
 
+@pytest.mark.skipif(not hasattr(bytes, "__buffer__"), reason="Python buffer hooks require Python 3.12")
+def test_inspection_leaves_stateful_buffer_exports_for_the_operator():
+    class OneShot:
+        def __init__(self):
+            self.data = bytearray(b"abc")
+            self.exports = 0
+
+        def __buffer__(self, flags):
+            self.exports += 1
+            if self.exports > 1:
+                raise BufferError("buffer already exported")
+            return memoryview(self.data)
+
+    def consume_buffer(value):
+        with memoryview(value) as view:
+            return view.tobytes()
+
+    value = OneShot()
+    result = Pipeline([consume_buffer]).inspect(value, capture_input=False)
+
+    assert result.spans[0].output_value == b"abc"
+    assert result.spans[0].memory_footprint == MemoryFootprint(3, 0, 6)
+    assert value.exports == 1
+
+
+def test_object_array_handoff_counts_referenced_buffers_once():
+    payload = np.empty(4096, dtype=np.uint8)
+    objects = np.empty(2, dtype=object)
+    objects[0] = objects[1] = payload
+
+    result = Pipeline([lambda value: value]).inspect(objects, capture_input=False)
+
+    size = objects.nbytes + payload.nbytes
+    assert result.spans[0].memory_footprint == MemoryFootprint(size, 0, size)
+
+
 def test_masked_array_handoff_counts_both_data_and_mask_once():
     mask = np.zeros(32, dtype=bool)
 
@@ -153,6 +189,32 @@ def test_overlapping_native_numpy_views_are_counted_once(buffer):
     assert trace.input_bytes == 32
     assert trace.output_bytes == 28
     assert trace.spans[0].memory_footprint == MemoryFootprint(28, 0, 32)
+
+
+@pytest.mark.parametrize("stride", [2, -2])
+def test_strided_native_numpy_output_counts_its_visible_storage(stride):
+    def export_view(value):
+        return np.from_dlpack(value[::stride])
+
+    result = Pipeline([export_view]).inspect(np.empty(32, dtype=np.uint8), capture_input=False)
+
+    assert result.spans[0].memory_footprint == MemoryFootprint(31, 0, 32)
+
+
+def test_native_numpy_view_shares_storage_with_python_buffer_subclass(monkeypatch):
+    class Buffer(bytearray):
+        pass
+
+    buffer = Buffer(64)
+    view = np.from_dlpack(np.frombuffer(buffer, dtype=np.uint8)[8:])
+
+    def unexpected_hook(*args):
+        pytest.fail("sizing called a Python buffer hook")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Buffer, "__buffer__", unexpected_hook, raising=False)
+        patch.setattr(Buffer, "__release_buffer__", unexpected_hook, raising=False)
+        assert memory._buffer_bytes((buffer, view)) == len(buffer)
 
 
 def test_in_place_mutations_preserve_the_initial_reading_and_use_live_storage():

@@ -60,9 +60,12 @@ def test_inspection_captures_memory_and_preserves_it_in_saved_regions():
 
     serializer = InspectionSerializer()
     restored = serializer.loads(serializer.dumps(result))
+    start_time = result.spans[1].child_trace.start_time
+    assert start_time is not None
     for inspection in (result, restored):
         batch = inspection.spans[1]
         assert batch.memory_footprint == MemoryFootprint(10, 0, 15)
+        assert batch.child_trace.start_time == start_time
         assert batch.child_trace.input_bytes == 5
         assert batch.child_trace.output_bytes == 10
         assert batch.child_trace.spans[0].memory_footprint == MemoryFootprint(10, 0, 15)

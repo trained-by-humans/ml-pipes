@@ -4,7 +4,7 @@ import dataclasses
 import pickle
 from pathlib import Path
 
-from ml_pipes.tracing import InvocationTrace, StepSpan
+from ml_pipes.tracing import StepSpan
 
 
 class InspectionResult:
@@ -62,15 +62,11 @@ class InspectionSerializer:
 
     @staticmethod
     def _sanitize_span(span: StepSpan) -> StepSpan:
-        child = None
-        if span.child_trace is not None:
-            child = InvocationTrace(
-                spans=[InspectionSerializer._sanitize_span(child_span) for child_span in span.child_trace.spans],
-                total_duration_s=span.child_trace.total_duration_s,
-                batch_size=span.child_trace.batch_size,
-                workers=span.child_trace.workers,
-                input_bytes=span.child_trace.input_bytes,
-                output_bytes=span.child_trace.output_bytes,
+        child = span.child_trace
+        if child is not None:
+            child = dataclasses.replace(
+                child,
+                spans=[InspectionSerializer._sanitize_span(child_span) for child_span in child.spans],
             )
         return dataclasses.replace(span, operator_type=None, child_trace=child)
 
