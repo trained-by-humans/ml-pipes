@@ -372,13 +372,10 @@ warmup_growth_bytes = warmed_up.known_bytes - initialized.known_bytes
 retained_growth_bytes = finished.known_bytes - warmed_up.known_bytes
 ```
 
-`known_bytes` estimates Python-visible storage reachable from the operator
-graph, including embedded pipelines. It counts shared objects and NumPy
-backing arrays once. `numpy_storage_bytes` is the NumPy-owned portion of that
-total. The snapshot follows captured function state and the backing buffers of
-NumPy views. Module globals, attached collectors, and native allocations
-hidden behind bindings such as ONNX Runtime session pools fall outside the
-estimate.
+`known_bytes` estimates how much Python-visible storage the loaded pipeline
+retains, counting shared storage once. `numpy_storage_bytes` shows how much of
+that total belongs to NumPy. For a process-wide view that includes native
+runtime memory, see [Process memory monitoring](#process-memory-monitoring).
 
 See the [`ml_pipes.memory` implementation](https://github.com/trained-by-humans/ml-pipes/blob/main/packages/core/src/ml_pipes/memory.py).
 

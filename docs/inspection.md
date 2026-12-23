@@ -100,8 +100,8 @@ Region output snapshots appear at the closing boundary.
 > Inspection also captures the pipeline input. Pass `capture_input=False` to
 > omit the initial input snapshot.
 
-Inspection also measures the data buffers live at each step boundary, such as
-byte arrays and NumPy arrays. The measurements are in bytes.
+Inspection also measures the size of live data buffers at each step boundary
+in bytes.
 
 | Measurement | What it represents |
 |---|---|
@@ -113,6 +113,9 @@ For example, if a step returns an image and stores that same image in context,
 the image contributes once to the total. Read the measurements through each
 step's `memory_footprint` in `result.spans`. For process-wide memory, see
 [Process resources](tracing.md#process-resources).
+
+In the combined child trace for `PerItem`, `LazyPerItem`, or `Scatter`, each
+step shows the average across items with a measurement for that step.
 
 > [!CAUTION]
 > Inspection describes iterators without consuming them. An unconsumed lazy

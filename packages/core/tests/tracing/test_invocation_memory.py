@@ -3,6 +3,7 @@ from __future__ import annotations
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from mmap import mmap
 from threading import Barrier
 
 import numpy as np
@@ -64,16 +65,49 @@ def test_handoff_counts_distinct_buffers_and_deduplicates_context_aliases():
     assert earlier_spans.peak_invocation_memory == (40, "2:prepare")
 
 
-def test_handoff_counts_buffers_reachable_from_context_mapping_attributes():
+def test_handoff_counts_buffers_reachable_from_context_keys_and_attributes():
     class ContextValues(dict):
         pass
 
+    class ContextKey(str):
+        pass
+
     image = bytearray(2)
-    context = ContextValues(image=image)
+    key = ContextKey("image")
+    key.metadata = bytes(4)
+    context = ContextValues({key: image})
     context.scratch = bytearray(8)
 
-    assert memory._measure_handoff(image, image, context, context) == MemoryFootprint(2, 10, 10)
-    assert memory._measure_handoff(image, image, context, dict(context)) == MemoryFootprint(2, 2, 10)
+    assert memory._measure_handoff(image, image, context, context) == MemoryFootprint(2, 14, 14)
+    assert memory._measure_handoff(image, image, context, dict(context)) == MemoryFootprint(2, 6, 14)
+
+
+def test_mapped_bytes_are_counted_once_across_buffer_and_array_views(tmp_path):
+    path = tmp_path / "mapped.bin"
+    path.write_bytes(bytes(4096))
+
+    with path.open("r+b") as file, mmap(file.fileno(), 0) as buffer:
+        data = np.ndarray((4096,), dtype=np.uint8, buffer=buffer)
+        assert memory._buffer_bytes(buffer) == 4096
+        assert memory._buffer_bytes(data) == 4096
+        assert memory._buffer_bytes((data, data[:16], buffer)) == 4096
+        del data
+
+    mapped = np.memmap(path, dtype=np.uint8, mode="r")
+    assert memory._buffer_bytes((mapped, mapped[:16])) == 4096
+
+
+def test_masked_array_handoff_counts_both_data_and_mask_once():
+    mask = np.zeros(32, dtype=bool)
+
+    def attach_mask(value):
+        return np.ma.MaskedArray(value, mask=mask, copy=False)
+
+    data = np.empty(32, dtype=np.uint8)
+    result = Pipeline([attach_mask]).inspect(data, capture_input=False)
+
+    assert result.spans[0].memory_footprint == MemoryFootprint(64, 0, 64)
+    assert memory._buffer_bytes((attach_mask(data), data, mask)) == 64
 
 
 def test_numpy_and_memoryview_aliases_count_their_python_buffer_once():
@@ -89,6 +123,17 @@ def test_numpy_and_memoryview_aliases_count_their_python_buffer_once():
     trace = collector.last_trace
     assert trace.input_bytes == trace.output_bytes == 32
     assert trace.spans[-1].memory_footprint == MemoryFootprint(32, 32, 32)
+
+
+def test_numpy_stride_views_count_python_buffer_subclass_once():
+    class Buffer(bytearray):
+        pass
+
+    buffer = Buffer(32)
+    array = np.frombuffer(buffer, dtype=np.uint8)
+    view = np.lib.stride_tricks.as_strided(array, shape=array.shape, strides=array.strides)
+
+    assert memory._buffer_bytes((buffer, array, view)) == len(buffer)
 
 
 @pytest.mark.parametrize("buffer", [np.empty(32, dtype=np.uint8), bytearray(32)], ids=["numpy", "python"])
@@ -443,7 +488,7 @@ def test_merged_regions_follow_memory_capture_flag(monkeypatch, region, capture_
 
     child = trace.spans[0].child_trace
     assert [span.label for span in child.spans] == ["1:expand"]
-    if region == "scatter" and capture_memory:
+    if capture_memory:
         assert child.input_bytes == 12
         assert child.output_bytes == 24
         assert child.peak_invocation_memory == (36, "1:expand")

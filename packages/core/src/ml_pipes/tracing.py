@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import GeneratorType
 from typing import Any
@@ -416,7 +416,11 @@ def _mean_footprint(spans: list[StepSpan], input_bytes: int | None) -> MemoryFoo
     )
 
 
-def merge_traces(traces: list[InvocationTrace]) -> InvocationTrace:
+def merge_traces(
+    traces: list[InvocationTrace],
+    *,
+    merge_attributes: Callable[[list[StepSpan]], dict[str, Any]] | None = None,
+) -> InvocationTrace:
     """Average durations and available memory readings across child traces."""
     if not traces:
         return InvocationTrace()
@@ -435,23 +439,28 @@ def merge_traces(traces: list[InvocationTrace]) -> InvocationTrace:
                     input_bytes = footprint.input_bytes
                 inputs_by_label.setdefault(s.label, []).append(input_bytes)
                 input_bytes = footprint.output_bytes
-    spans = [
-        StepSpan(
-            label=label,
-            start_time=0.0,
-            duration_s=sum(s.duration_s for s in group) / n,
-            error=any(s.error for s in group),
-            operator_config=group[0].operator_config,
-            attributes=copy.deepcopy(group[0].attributes),
-            input_shape=group[0].input_shape,
-            output_shape=group[0].output_shape,
-            output_value=group[0].output_value,
-            child_trace=merge_traces([s.child_trace for s in group if s.child_trace is not None]) if any(s.child_trace for s in group) else None,
-            operator_type=group[0].operator_type,
-            memory_footprint=_mean_footprint(group, _mean_bytes(inputs_by_label.get(label, ()))),
+    spans = []
+    for label, group in seen.items():
+        first = group[0]
+        children = [span.child_trace for span in group if span.child_trace is not None]
+        child_trace = merge_traces(children, merge_attributes=merge_attributes) if children else None
+        attributes = copy.deepcopy(first.attributes) if merge_attributes is None else merge_attributes(group)
+        spans.append(
+            StepSpan(
+                label=label,
+                start_time=0.0,
+                duration_s=sum(span.duration_s for span in group) / n,
+                error=any(span.error for span in group),
+                operator_config=first.operator_config,
+                attributes=attributes,
+                input_shape=first.input_shape,
+                output_shape=first.output_shape,
+                output_value=first.output_value,
+                child_trace=child_trace,
+                operator_type=first.operator_type,
+                memory_footprint=_mean_footprint(group, _mean_bytes(inputs_by_label.get(label, ()))),
+            )
         )
-        for label, group in seen.items()
-    ]
     return InvocationTrace(
         spans=spans,
         total_duration_s=sum(t.total_duration_s for t in traces) / n,

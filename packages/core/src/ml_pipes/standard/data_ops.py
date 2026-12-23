@@ -24,7 +24,17 @@ from ml_pipes.control import SHORT_CIRCUIT
 from ml_pipes.operator import Operator
 from ml_pipes.region import RegionCloser, RegionExecutor, RegionOpener, RegionTraceLike
 from ml_pipes.selector import Selector, SelectorInput
-from ml_pipes.tracing import PendingSpan, InvocationTrace, StepSpan, TracingConfig, _NoOpTrace, _extract_shape, capture_value, operator_config
+from ml_pipes.tracing import (
+    InvocationTrace,
+    PendingSpan,
+    StepSpan,
+    TracingConfig,
+    _NoOpTrace,
+    _extract_shape,
+    capture_value,
+    merge_traces,
+    operator_config,
+)
 
 
 StateT = TypeVar("StateT")
@@ -222,44 +232,7 @@ def _merge_item_span_attributes(group: list[StepSpan]) -> dict[str, Any]:
 
 
 def _merge_item_traces(traces: list[InvocationTrace]) -> InvocationTrace:
-    if not traces:
-        return InvocationTrace()
-    n = len(traces)
-    traces_with_batch_size = [trace for trace in traces if trace.batch_size is not None]
-    grouped_spans: dict[str, list[StepSpan]] = {}
-    for trace in traces:
-        for span in trace.spans:
-            grouped_spans.setdefault(span.label, []).append(span)
-    spans = [
-        StepSpan(
-            label=label,
-            start_time=0.0,
-            duration_s=sum(span.duration_s for span in group) / n,
-            error=any(span.error for span in group),
-            operator_config=group[0].operator_config,
-            attributes=_merge_item_span_attributes(group),
-            input_shape=group[0].input_shape,
-            output_shape=group[0].output_shape,
-            output_value=group[0].output_value,
-            child_trace=(
-                _merge_item_traces([span.child_trace for span in group if span.child_trace is not None])
-                if any(span.child_trace is not None for span in group)
-                else None
-            ),
-            operator_type=group[0].operator_type,
-        )
-        for label, group in grouped_spans.items()
-    ]
-    return InvocationTrace(
-        spans=spans,
-        total_duration_s=sum(trace.total_duration_s for trace in traces) / n,
-        batch_size=(
-            sum(trace.batch_size for trace in traces_with_batch_size) / len(traces_with_batch_size)
-            if traces_with_batch_size
-            else None
-        ),
-        workers=traces[0].workers,
-    )
+    return merge_traces(traces, merge_attributes=_merge_item_span_attributes)
 
 
 class _MeasuredIterable:

@@ -33,6 +33,14 @@ _PYTHON_BUFFER_TYPES = (bytes, bytearray, array)
 _BUFFER_TYPES = (*_PYTHON_BUFFER_TYPES, np.ndarray, memoryview)
 
 
+def _stored_references(value: object) -> list[object]:
+    references = get_referents(value)
+    if issubclass(type(value), dict):
+        # CPython can omit keys from the GC traversal of string-key dictionaries.
+        references.extend(dict.keys(value))
+    return references
+
+
 @dataclass(frozen=True)
 class PipelineMemorySnapshot:
     """Known bytes reachable from a pipeline, including its NumPy storage."""
@@ -74,7 +82,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
                 numpy_storage_bytes += value.nbytes
             elif value.base is not None:
                 pending.append(value.base)
-        pending.extend(get_referents(value))
+        pending.extend(_stored_references(value))
 
     return PipelineMemorySnapshot(known_bytes, numpy_storage_bytes)
 
@@ -111,21 +119,33 @@ class _BufferStorage:
                 try:
                     pending.append(value.obj)
                 except ValueError:
-                    continue  # A released view no longer retains a buffer.
+                    pass  # A released view no longer retains a buffer.
             elif issubclass(value_type, np.ndarray):
                 base = np.ndarray.base.__get__(value)
-                if base is not None and (issubclass(type(base), _BUFFER_TYPES) or get_referents(base)):
+                if base is not None:
                     pending.append(base)
-                    continue
-
-                # A native owner such as an ONNX Runtime capsule may expose only
-                # the contiguous storage visible through the root NumPy array.
-                flags = np.ndarray.flags.__get__(value)
-                if flags.owndata or flags.c_contiguous or flags.f_contiguous:
-                    self._add_array_range(value)
+                if base is None or not (
+                    issubclass(type(base), _BUFFER_TYPES) or get_referents(base)
+                ):
+                    # A native owner can expose storage only through the array.
+                    flags = np.ndarray.flags.__get__(value)
+                    if flags.owndata or flags.c_contiguous or flags.f_contiguous:
+                        self._add_array_range(value)
             else:
-                # Walk stored references without calling payload accessors or iterating lazy values.
-                pending.extend(get_referents(value))
+                self._add_exported_range(value)
+
+            # Stored references also include buffers in array subclass state.
+            pending.extend(_stored_references(value))
+
+    def _add_exported_range(self, value: object) -> None:
+        try:
+            view = memoryview(value)
+        except Exception:
+            # Values without an available buffer can still have stored references.
+            return
+        with view:
+            if view.c_contiguous and view.nbytes:
+                self._add_array_range(np.frombuffer(view, dtype=np.uint8))
 
     def _add_array_range(self, value: np.ndarray) -> None:
         size = np.ndarray.nbytes.__get__(value)

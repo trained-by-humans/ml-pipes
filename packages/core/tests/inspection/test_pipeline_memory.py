@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sys import getsizeof
+
 import numpy as np
 
 from ml_pipes.collectors import CaptureCollector
@@ -37,6 +39,24 @@ def test_pipeline_memory_snapshots_show_retained_cache_growth():
     assert pipeline.memory_snapshot() == snapshot_pipeline_memory(pipeline)
     assert pipeline.memory_snapshot().numpy_storage_bytes == 0
     assert finished.numpy_storage_bytes == 3 * 1024**2
+
+
+def test_snapshot_counts_retained_string_keys():
+    class Cache:
+        def __init__(self, key: str):
+            self.entries = {key: None}
+
+        def __call__(self, value):
+            return value
+
+    small_key = "cache-key"
+    large_key = small_key * 2048
+    cache = Cache(small_key)
+    pipeline = Pipeline([cache])
+    before = pipeline.memory_snapshot()
+    cache.entries = {large_key: None}
+
+    assert pipeline.memory_snapshot().known_bytes - before.known_bytes == getsizeof(large_key) - getsizeof(small_key)
 
 
 def test_snapshot_counts_shared_backing_array_once_across_embedded_pipelines():
