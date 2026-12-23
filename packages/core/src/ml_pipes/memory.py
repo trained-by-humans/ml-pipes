@@ -124,7 +124,12 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
             known_bytes += getsizeof(value, 0)
             continue
 
-        known_bytes += getsizeof(value, 0)
+        is_numpy_array = issubclass(value_type, np.ndarray)
+        if is_numpy_array:
+            # Use NumPy's size calculation so the owned buffer is included before subtraction.
+            known_bytes += np.ndarray.__sizeof__(value)
+        else:
+            known_bytes += getsizeof(value, 0)
 
         if isinstance(value, Pipeline):
             pending.append(value.operators)
@@ -135,7 +140,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
                 if ref is not value.__globals__ and ref is not value.__builtins__
             )
             continue
-        if isinstance(value, np.ndarray):
+        if is_numpy_array:
             base = np.ndarray.base.__get__(value)
             if base is not None:
                 pending.append(base)
@@ -143,7 +148,7 @@ def snapshot_pipeline_memory(pipeline: Pipeline[Any, Any]) -> PipelineMemorySnap
                 # A view can wrap an exporter whose getsizeof omits the buffer, such as mmap.
                 numpy_storage._add_array_range(value)
             if np.ndarray.flags.__get__(value).owndata:
-                # getsizeof includes data owned by the array. Count it through the range union instead.
+                # Count owned data through the range union.
                 known_bytes -= np.ndarray.nbytes.__get__(value)
         elif isinstance(value, np.void) and value.base is not None:
             # getsizeof includes the record's bytes even when they belong to its base.

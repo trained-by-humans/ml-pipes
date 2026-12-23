@@ -220,6 +220,21 @@ def test_owning_numpy_array_counts_its_allocation_with_overlapping_strides():
     assert _buffer_bytes(array) == array.nbytes
 
 
+def test_snapshot_counts_numpy_subclass_buffers_with_a_custom_sizeof():
+    class CachedArray(np.ndarray):
+        def __sizeof__(self):
+            return object.__sizeof__(self)
+
+    array = CachedArray((10_000,), dtype=np.uint8)
+    array.cache = np.empty(4096, dtype=np.uint8)
+    pipeline = Pipeline([lambda value: array])
+
+    snapshot = pipeline.memory_snapshot()
+
+    assert snapshot.numpy_storage_bytes == array.nbytes + array.cache.nbytes
+    assert snapshot.known_bytes >= snapshot.numpy_storage_bytes
+
+
 def test_snapshot_excludes_function_globals_and_the_attached_collector(monkeypatch):
     monkeypatch.setitem(globals(), "_unrelated_array", np.empty(1024**2, dtype=np.uint8))
 
