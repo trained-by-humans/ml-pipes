@@ -1,13 +1,13 @@
 """
 Trace YOLOv8 pipeline execution on a sample image.
 
-Attaches a `TraceCollector` and prints both a single invocation trace and an
-aggregate summary across repeated runs.
+Prints step timings for one call and a timing summary across repeated runs.
 
 Run from the repo root:
     python examples/run_yolo8_tracing.py
     python examples/run_yolo8_tracing.py --input path/to/photo.jpg
     python examples/run_yolo8_tracing.py --model-path path/to/model.onnx --runs 10
+    python examples/run_yolo8_tracing.py --process-memory
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from run_yolo8_onnx import BUNDLED_MODEL_PATH, yolo8_inference_pipeline
 from ml_pipes.collectors import (
     AggregateCollector,
     PrintCollector,
+    ResourceCollector,
 )
 
 
@@ -39,6 +40,7 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=None, help="Input image path. Defaults to the sample COCO image.")
     parser.add_argument("--output", type=Path, default=None, help="Output image path. Defaults to a file under the assets directory.")
     parser.add_argument("--runs", type=int, default=5, help="Number of inference runs for aggregate stats.")
+    parser.add_argument("--process-memory", action="store_true", help="Sample RSS, CPU time, and thread count during the detailed trace (requires psutil).")
     args = parser.parse_args()
 
     model_path = resolve_model_path(args.model_path, BUNDLED_MODEL_PATH)
@@ -52,8 +54,15 @@ def main() -> int:
 
     # --- single detailed trace (warm-up run) ---
     print("\n=== Single invocation trace (warm-up run) ===\n")
-    pipeline.set_tracing(PrintCollector())
-    pipeline(image_path)
+    if args.process_memory:
+        with ResourceCollector() as collector:
+            pipeline.set_tracing(collector)
+            pipeline(image_path)
+            if collector.last_report is not None:
+                print(collector.last_report)
+    else:
+        pipeline.set_tracing(PrintCollector())
+        pipeline(image_path)
     pipeline.set_tracing(None)
 
     # --- aggregate over N runs ---
@@ -63,6 +72,7 @@ def main() -> int:
     for _ in range(args.runs):
         pipeline(image_path)
     pipeline.set_tracing(None)
+    agg.flush()
     agg.print_summary()
 
     print(f"\nAnnotated image saved to: {output_path}", file=sys.stderr)

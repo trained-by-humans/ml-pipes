@@ -38,9 +38,7 @@ class RegionOpener(Generic[InputT, OutputT]):
     flows through `run_region`.
 
     Subclasses set `closing_type` to their matching closer class and implement
-    `execute_region`.  `_step_into_region` in Pipeline pre-computes `label` and
-    `region`, then calls `execute_region` and wraps the result into the
-    `(result, context, next_i)` triple it needs.
+    `run_region`. Pipeline supplies a bounded `execute_region` callback.
     """
 
     closing_type: type["RegionCloser[Any, Any]"]

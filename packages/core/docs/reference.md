@@ -11,6 +11,9 @@ package catalogs, see
 |---|---|
 | `ml_pipes.core` | Owns `Pipeline`, `Operator`, and pipeline-composition helpers such as `embed()` and `inline()`. |
 | `ml_pipes.standard` | Owns the generic reusable operators listed below. |
+| `ml_pipes.tracing` | Provides `InvocationTrace`, `StepSpan`, and [handoff memory measurements used by inspection](../../../docs/inspection.md#what-inspection-captures). |
+| `ml_pipes.collectors` | Provides collectors for [timing, throughput, and process memory](../../../docs/tracing.md#built-in-collectors). |
+| `ml_pipes.memory` | Provides [on-demand pipeline memory snapshots](../../../docs/performance.md#pipeline-memory). |
 
 ## Core Pipeline Primitives
 
@@ -40,7 +43,7 @@ package catalogs, see
 | `Gather()` | region closer | Collects `Scatter` region outputs back into `list[U]`. |
 | `PerItem()` | `Iterable[T]` -> region over `T` | Eagerly runs the enclosed region once per item. Pair with `CollectItems()`. |
 | `CollectItems()` | region closer | Materializes `PerItem` outputs as `list[U]`. |
-| `LazyPerItem()` | `Iterable[T]` -> region over `T` | Lazily runs the enclosed region once per item. Pair with `StreamItems()`. |
+| `LazyPerItem()` | `Iterable[T]` -> region over `T` | Runs the enclosed region as items are requested. Pair with `StreamItems()`. See [lazy per-item regions](../../../docs/regions.md#lazyperitem--streamitems). |
 | `StreamItems()` | region closer | Exposes `LazyPerItem` outputs as `Iterable[U]`. |
 
 ## Data Preparation

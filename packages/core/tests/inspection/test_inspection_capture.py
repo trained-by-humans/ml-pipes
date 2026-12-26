@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from ml_pipes.collectors import CaptureCollector
 from ml_pipes.core import Pipeline, SHORT_CIRCUIT
 from ml_pipes.inspection import InspectionSerializer
-from ml_pipes.tracing import InvocationTrace, TraceCollector
+from ml_pipes.standard import Batch, UnBatch
+from ml_pipes.tracing import InvocationTrace, MemoryFootprint, TraceCollector
 
 
 def _double(value: int) -> int:
@@ -43,6 +45,33 @@ def test_inspect_ignores_active_trace_collector() -> None:
 
     assert [span.label for span in result.spans] == ["Input", "0:_double"]
     assert result.spans[1].output_value == 6
+
+
+def test_inspection_captures_memory_and_preserves_it_in_saved_regions():
+    def expand(values):
+        return [bytearray(len(value) * 2) for value in values]
+
+    pipeline = Pipeline([Batch(1), expand, UnBatch()])
+    collector = CaptureCollector()
+    pipeline.set_tracing(collector)
+
+    result = pipeline.inspect(b"image", capture_input=False)
+    assert collector.last_trace is None
+
+    serializer = InspectionSerializer()
+    restored = serializer.loads(serializer.dumps(result))
+    start_time = result.spans[1].child_trace.start_time
+    assert start_time is not None
+    for inspection in (result, restored):
+        batch = inspection.spans[1]
+        assert batch.memory_footprint == MemoryFootprint(10, 0, 15)
+        assert batch.child_trace.start_time == start_time
+        assert batch.child_trace.input_bytes == 5
+        assert batch.child_trace.output_bytes == 10
+        assert batch.child_trace.spans[0].memory_footprint == MemoryFootprint(10, 0, 15)
+
+    pipeline(b"image")
+    assert all(span.memory_footprint is None for span in collector.last_trace.spans)
 
 
 def test_inspection_round_trip_preserves_callable_config_and_captured_output():

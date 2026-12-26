@@ -173,6 +173,35 @@ What happens at runtime:
 This pattern is useful when one input naturally expands into many independent
 pieces of work, such as tiles, frames, or per-item transforms.
 
+### LazyPerItem / StreamItems
+
+`LazyPerItem` / `StreamItems` turns an input iterable into an output iterator.
+The enclosed operators are ordinary per-item steps. Each receives the current
+value for one item and passes its result to the next step. The region defers
+the whole sequence until a consumer requests that item.
+
+```python
+from ml_pipes.core import Pipeline
+from ml_pipes.standard import LazyPerItem, Map, StreamItems
+
+
+pipeline = Pipeline([
+    LazyPerItem(),
+    Map(lambda item: item * 2),
+    Map(lambda item: f"item-{item}"),
+    StreamItems(),
+])
+
+items = pipeline([1, 2, 3])
+print(next(items))  # item-2
+print(list(items))  # ['item-4', 'item-6']
+```
+
+`next(items)` runs both `Map` steps for the first input. `list(items)` runs both
+steps for each remaining input. Here, the caller consumes the iterator after
+the pipeline call returns, so a trace of that call shows only the outer region.
+See [Pending Spans](tracing.md#pending-spans).
+
 ## How To Define A Region
 
 A custom region is another opener / closer pair in the same pipeline model.
@@ -209,10 +238,15 @@ It receives:
 - `label`: the operator label used in traces
 - `execute_region`: a bounded callable for the enclosed operator slice
 - `trace`: the parent trace object
-- `cfg`: tracing configuration
+- `cfg`: a copy of the caller's tracing configuration when present, shared with
+  the bounded executor for child calls
 
 The opener can call `execute_region(...)` once, many times, on different
 threads, or after some coordination step. That is the core extension point.
+
+During inspection, the pipeline measures the caller's handoff by default. An
+opener can supply `memory_footprint` on its outer span when `cfg.capture_memory`
+is enabled. A `PendingSpan` can receive the default measurement until it closes.
 
 ### 4. Return the post-region value
 

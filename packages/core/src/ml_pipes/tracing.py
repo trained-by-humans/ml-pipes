@@ -3,10 +3,20 @@ from __future__ import annotations
 import copy
 import dataclasses
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import GeneratorType
 from typing import Any
+
+
+@dataclass(frozen=True)
+class MemoryFootprint:
+    """Bytes of supported buffer storage visible at a step handoff."""
+
+    output_bytes: int
+    context_bytes: int
+    total_bytes: int
+    input_bytes: int | None = None  # Merged steps use the inputs of their participating children.
 
 
 @dataclass
@@ -22,6 +32,8 @@ class StepSpan:
     output_value: Any = None
     child_trace: InvocationTrace | None = None
     operator_type: type | None = None
+    memory_footprint: MemoryFootprint | None = None
+    _is_auxiliary: bool = False  # Timing and snapshot spans do not advance the data handoff.
 
     def __repr__(self) -> str:
         parts = [f"{self.label} {self.duration_s * 1000:.2f}ms"]
@@ -49,6 +61,8 @@ class PendingSpan:
     output_value: Any = None
     child_trace: InvocationTrace | None = None
     operator_type: type | None = None
+    memory_footprint: MemoryFootprint | None = None
+    _is_auxiliary: bool = False
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -75,6 +89,8 @@ class PendingSpan:
             output_value=capture_value(self.output_value),
             child_trace=freeze_trace(self.child_trace) if self.child_trace is not None else None,
             operator_type=self.operator_type,
+            memory_footprint=self.memory_footprint,
+            _is_auxiliary=self._is_auxiliary,
         )
         self.close()
         return frozen
@@ -94,11 +110,25 @@ class InvocationTrace:
     total_duration_s: float = 0.0
     batch_size: float | None = None
     workers: int | None = None
+    start_time: float | None = None  # time.perf_counter() at invocation start
+    input_bytes: int | None = None
+    output_bytes: int | None = None
+    _is_merged: bool = False  # Each merged step has its own input average, which can be unavailable.
 
     def span_fractions(self) -> dict[str, float]:
         if self.total_duration_s == 0.0:
             return {s.label: 0.0 for s in self.spans}
         return {s.label: s.duration_s / self.total_duration_s for s in self.spans}
+
+    @property
+    def peak_invocation_memory(self) -> tuple[int, str] | None:
+        """Return the highest step total and its label, in trace order on ties."""
+        peak = None
+        for span in self.spans:
+            footprint = span.memory_footprint
+            if footprint is not None and (peak is None or footprint.total_bytes > peak[0]):
+                peak = (footprint.total_bytes, span.label)
+        return peak
 
     def __repr__(self) -> str:
         return _fmt_trace(self)
@@ -120,6 +150,8 @@ def _freeze_span(span: StepSpan | PendingSpan) -> StepSpan:
         output_value=capture_value(span.output_value),
         child_trace=freeze_trace(span.child_trace) if span.child_trace is not None else None,
         operator_type=span.operator_type,
+        memory_footprint=span.memory_footprint,
+        _is_auxiliary=span._is_auxiliary,
     )
 
 
@@ -129,22 +161,51 @@ def freeze_trace(trace: InvocationTrace) -> InvocationTrace:
         total_duration_s=trace.total_duration_s,
         batch_size=trace.batch_size,
         workers=trace.workers,
+        start_time=trace.start_time,
+        input_bytes=trace.input_bytes,
+        output_bytes=trace.output_bytes,
+        _is_merged=trace._is_merged,
     )
+
+
+def _fmt_mib(size: int | None) -> str:
+    return "unavailable" if size is None else f"{size / 1024**2:.2f} MiB"
+
+
+def _spans_with_input_bytes(trace: InvocationTrace) -> Iterator[tuple[StepSpan, int | None]]:
+    input_bytes = trace.input_bytes
+    for span in trace.spans:
+        footprint = span.memory_footprint
+        if footprint is not None and (trace._is_merged or footprint.input_bytes is not None):
+            yield span, footprint.input_bytes
+        else:
+            yield span, input_bytes
+        if not span._is_auxiliary:
+            input_bytes = footprint.output_bytes if footprint is not None else None
 
 
 def _fmt_trace(trace: "InvocationTrace", indent: int = 0) -> str:
     prefix = "  " * indent
     fracs = trace.span_fractions()
     lines = []
-    for span in trace.spans:
+    for span, input_bytes in _spans_with_input_bytes(trace):
         mark = " !" if span.error else ""
         shape = f"  → {span.output_shape}" if span.output_shape else ""
         config = f"  cfg={span.operator_config}" if span.operator_config else ""
         attributes = f"  attributes={span.attributes}" if span.attributes else ""
+        footprint = span.memory_footprint
+        memory = ""
+        if footprint is not None:
+            memory = (
+                f"  Input {_fmt_mib(input_bytes)}"
+                f" · Output {_fmt_mib(footprint.output_bytes)}"
+                f" · Context {_fmt_mib(footprint.context_bytes)}"
+                f" · Total {_fmt_mib(footprint.total_bytes)}"
+            )
         label = span.label[:29] + "…" if len(span.label) > 30 else span.label
         lines.append(
             f"{prefix}  {label:30s} {span.duration_s * 1000:7.2f}ms"
-            f"  ({fracs[span.label] * 100:4.1f}%){mark}{shape}{config}{attributes}"
+            f"  ({fracs[span.label] * 100:4.1f}%){mark}{shape}{config}{attributes}{memory}"
         )
         if span.child_trace is not None:
             ct = span.child_trace
@@ -157,6 +218,13 @@ def _fmt_trace(trace: "InvocationTrace", indent: int = 0) -> str:
             lines.append(f"{prefix}    ↳ child trace{annotation}:")
             lines.append(_fmt_trace(span.child_trace, indent + 2))
     lines.append(f"{prefix}  {'total':30s} {trace.total_duration_s * 1000:7.2f}ms")
+    if trace.input_bytes is not None:
+        peak = trace.peak_invocation_memory
+        peak_text = "unavailable" if peak is None else f"{_fmt_mib(peak[0])} at {peak[1]}"
+        lines.append(
+            f"{prefix}  Memory · Input {_fmt_mib(trace.input_bytes)}"
+            f" · Output {_fmt_mib(trace.output_bytes)} · Peak {peak_text}"
+        )
     return "\n".join(lines)
 
 
@@ -172,6 +240,7 @@ class TracingConfig:
     capture_config: bool = False
     capture_shapes: bool = False
     _capture_outputs: bool = False  # used internally by Pipeline.inspect(); not exposed via set_tracing()
+    capture_memory: bool = False
 
 
 def capture_value(value: Any) -> Any:
@@ -268,20 +337,16 @@ class TraceCollector(ABC):
     def on_trace(self, trace: InvocationTrace) -> None: ...
 
 
-class _NoOpSpanList:
-    """Accepts appends and discards them — used by _NoOpTrace."""
+class _NoOpCollection(tuple):
+    """An empty sequence that discards appended values."""
     def append(self, _: Any) -> None:
         pass
 
 
 class _NoOpTrace:
-    """Stands in for InvocationTrace when no collector is attached.
-
-    All mutations are accepted and silently discarded so _step and
-    _step_into_batch need no if-guards — there is one code path.
-    """
+    """Transient execution state for a trace that discards its spans."""
     def __init__(self, batch_size: int | None = None) -> None:
-        self.spans: Any = _NoOpSpanList()
+        self.spans: Any = _NoOpCollection()
         self.total_duration_s: float = 0.0
         self.batch_size = batch_size
 
@@ -343,44 +408,80 @@ def accumulate_trace_mean(avg: InvocationTrace, incoming: InvocationTrace, n: in
             output_value=inc.output_value,
             child_trace=child,
             operator_type=inc.operator_type,
+            _is_auxiliary=inc._is_auxiliary,
         ))
         if child is not None:
             accumulate_trace_mean(child, inc.child_trace, 1)
 
 
-def merge_traces(traces: list[InvocationTrace]) -> InvocationTrace:
-    """Return a new InvocationTrace whose per-span durations are the mean across *traces*."""
+def _mean_bytes(values: Iterable[int | None]) -> int | None:
+    measured = [value for value in values if value is not None]
+    return round(sum(measured) / len(measured)) if measured else None
+
+
+def _mean_footprint(spans: list[StepSpan], input_bytes: int | None) -> MemoryFootprint | None:
+    measured = [span.memory_footprint for span in spans if span.memory_footprint is not None]
+    if not measured:
+        return None
+    n = len(measured)
+    return MemoryFootprint(
+        output_bytes=round(sum(footprint.output_bytes for footprint in measured) / n),
+        context_bytes=round(sum(footprint.context_bytes for footprint in measured) / n),
+        total_bytes=round(sum(footprint.total_bytes for footprint in measured) / n),
+        input_bytes=input_bytes,
+    )
+
+
+def merge_traces(
+    traces: list[InvocationTrace],
+    *,
+    merge_attributes: Callable[[list[StepSpan]], dict[str, Any]] | None = None,
+) -> InvocationTrace:
+    """Average durations and available memory readings across child traces."""
     if not traces:
         return InvocationTrace()
     n = len(traces)
     traces_with_batch_size = [t for t in traces if t.batch_size is not None]
     # Collect all span labels in first-seen order.
     seen: dict[str, list[StepSpan]] = {}
+    inputs_by_label: dict[str, list[int | None]] = {}
     for t in traces:
-        for s in t.spans:
+        for s, input_bytes in _spans_with_input_bytes(t):
             seen.setdefault(s.label, []).append(s)
-    spans = [
-        StepSpan(
-            label=label,
-            start_time=0.0,
-            duration_s=sum(s.duration_s for s in group) / n,
-            error=any(s.error for s in group),
-            operator_config=group[0].operator_config,
-            attributes=copy.deepcopy(group[0].attributes),
-            input_shape=group[0].input_shape,
-            output_shape=group[0].output_shape,
-            output_value=group[0].output_value,
-            child_trace=merge_traces([s.child_trace for s in group if s.child_trace is not None]) if any(s.child_trace for s in group) else None,
-            operator_type=group[0].operator_type,
+            if s.memory_footprint is not None:
+                inputs_by_label.setdefault(s.label, []).append(input_bytes)
+    spans = []
+    for label, group in seen.items():
+        first = group[0]
+        children = [span.child_trace for span in group if span.child_trace is not None]
+        child_trace = merge_traces(children, merge_attributes=merge_attributes) if children else None
+        attributes = copy.deepcopy(first.attributes) if merge_attributes is None else merge_attributes(group)
+        spans.append(
+            StepSpan(
+                label=label,
+                start_time=0.0,
+                duration_s=sum(span.duration_s for span in group) / n,
+                error=any(span.error for span in group),
+                operator_config=first.operator_config,
+                attributes=attributes,
+                input_shape=first.input_shape,
+                output_shape=first.output_shape,
+                output_value=first.output_value,
+                child_trace=child_trace,
+                operator_type=first.operator_type,
+                memory_footprint=_mean_footprint(group, _mean_bytes(inputs_by_label.get(label, ()))),
+                _is_auxiliary=first._is_auxiliary,
+            )
         )
-        for label, group in seen.items()
-    ]
     return InvocationTrace(
         spans=spans,
         total_duration_s=sum(t.total_duration_s for t in traces) / n,
         batch_size=sum(t.batch_size for t in traces_with_batch_size) / len(traces_with_batch_size)
         if traces_with_batch_size else None,
         workers=traces[0].workers,
+        input_bytes=_mean_bytes(t.input_bytes for t in traces),
+        output_bytes=_mean_bytes(t.output_bytes for t in traces),
+        _is_merged=True,
     )
 
 
