@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ml_pipes.collectors import CaptureCollector, ResourceCollector, ResourceSummary
+from ml_pipes.collectors import CaptureCollector, InvocationResourceReport, ResourceCollector, SessionResourceSummary
 from ml_pipes.collectors import resource_collector
 from ml_pipes.core import Pipeline
 from ml_pipes.tracing import InvocationTrace
@@ -154,7 +154,7 @@ def test_collector_reports_peak_and_stops_sampling(monkeypatch, capsys, print_in
         assert pipeline(7) == 7
         pipeline.set_tracing(None)
 
-    assert collector.last_report is not None
+    assert isinstance(collector.last_report, InvocationResourceReport)
     assert collector.last_report.rss_peak_bytes == peak
     assert collector.last_report.cpu_time_s is not None and collector.last_report.cpu_time_s > 0
     assert collector.last_report.average_cores is not None and collector.last_report.average_cores > 0
@@ -200,20 +200,20 @@ def test_session_summary_with_optional_gc_checkpoints(monkeypatch):
     monkeypatch.setattr(resource_collector, "gc", SimpleNamespace(collect=lambda: collected.append(True)))
 
     with ResourceCollector() as collector:
-        assert collector.summary() == ResourceSummary(
+        assert collector.summary() == SessionResourceSummary(
             100, 150, 150, cpu_time_s=0.5, average_cores=0.5, peak_thread_count=4,
         )
         assert not collected
-        assert collector.summary(collect_gc=True) == ResourceSummary(
+        assert collector.summary(collect_gc=True) == SessionResourceSummary(
             100, 175, 175, 120, cpu_time_s=1.5, average_cores=0.5, peak_thread_count=6,
         )
         assert len(collected) == 1
-        assert collector.summary() == ResourceSummary(
+        assert collector.summary() == SessionResourceSummary(
             100, 175, 125, cpu_time_s=2.0, average_cores=0.5, peak_thread_count=6,
         )
 
     collector.stop()  # Repeated stops keep the session totals frozen at context exit.
-    assert collector.summary(collect_gc=True) == ResourceSummary(
+    assert collector.summary(collect_gc=True) == SessionResourceSummary(
         100, 175, 200, 190, cpu_time_s=3.0, average_cores=0.6, peak_thread_count=6,
     )
     assert len(collected) == 2
@@ -247,7 +247,7 @@ def test_session_retains_peak_when_an_invocation_outlasts_sample_history(monkeyp
         pipeline.set_tracing(None)
         assert collector.last_report is not None
         assert collector.last_report.rss_peak_bytes is None
-        assert collector.summary() == ResourceSummary(100, 400, 100)
+        assert collector.summary() == SessionResourceSummary(100, 400, 100)
 
 
 @pytest.mark.parametrize("fails", [False, True])

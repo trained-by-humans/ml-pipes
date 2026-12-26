@@ -129,7 +129,7 @@ class _ResourceMonitor:
 
 
 @dataclass(frozen=True)
-class ResourceReport:
+class InvocationResourceReport:
     """A completed invocation and its sampled process resource usage."""
 
     trace: InvocationTrace
@@ -154,7 +154,7 @@ class ResourceReport:
 
 
 @dataclass(frozen=True)
-class ResourceSummary:
+class SessionResourceSummary:
     """Session resource readings at the time of a requested checkpoint."""
 
     rss_start_bytes: int | None
@@ -217,7 +217,7 @@ class ResourceCollector(SerialCollector):
                 thread_count=thread_count,
             )
 
-        self.last_report: ResourceReport | None = None
+        self.last_report: InvocationResourceReport | None = None
         self._print_invocation = print_invocation
         self._pid = getpid()
         self._monitor = _ResourceMonitor(read_sample, sample_interval_s, history_s)
@@ -236,7 +236,7 @@ class ResourceCollector(SerialCollector):
     def _collect(self, trace: InvocationTrace) -> None:
         start = trace.start_time
         usage = _Usage() if start is None else self._monitor.invocation_usage(start, start + trace.total_duration_s)
-        report = ResourceReport(
+        report = InvocationResourceReport(
             trace=trace,
             rss_peak_bytes=usage.rss_peak_bytes,
             cpu_time_s=usage.cpu_time_s,
@@ -247,7 +247,7 @@ class ResourceCollector(SerialCollector):
         if self._print_invocation:
             print(report._format_metrics())
 
-    def summary(self, *, collect_gc: bool = False) -> ResourceSummary:
+    def summary(self, *, collect_gc: bool = False) -> SessionResourceSummary:
         """Read session resource usage and optionally measure RSS after GC.
 
         Once sampling stops, checkpoints still read current RSS while session
@@ -259,7 +259,7 @@ class ResourceCollector(SerialCollector):
         if collect_gc:
             gc.collect()
             after_gc, usage = self._monitor.read_checkpoint()
-        return ResourceSummary(
+        return SessionResourceSummary(
             rss_start_bytes=self._monitor.rss_start_bytes,
             rss_peak_bytes=usage.rss_peak_bytes,
             rss_current_bytes=current,

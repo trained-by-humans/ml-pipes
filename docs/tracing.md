@@ -171,8 +171,9 @@ with ResourceCollector(print_invocation=True) as collector:
         pipeline.set_tracing(None)
 ```
 
-`last_report` describes the latest call. `summary()` describes the monitoring
-session. Set `print_invocation=True` to print metrics as calls finish.
+`last_report` holds an `InvocationResourceReport` for the latest call.
+`summary()` returns a `SessionResourceSummary` for the monitoring session.
+Set `print_invocation=True` to print metrics as calls finish.
 
 Create a separate `ResourceCollector` inside each worker process. Using an
 inherited collector in a forked worker raises `RuntimeError`. During a traced
